@@ -1,0 +1,21 @@
+.sandbox_data/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+dist/
+build/
+*.egg-info/
+runs.sqlite3
+
+# Local sample/research archives and expanded third-party repositories.
+real_samples/
+research_repos/
+
+# Local historical worktrees kept outside the public repository history.
+sandbox_1.0/
+sandbox_2.0/
