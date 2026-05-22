@@ -72,3 +72,27 @@ def test_sandbox_yaml_strong_override_build_plan(tmp_path: Path) -> None:
     assert plan.install_commands == ["pip install demo"]
     assert plan.build_commands == ["python -m compileall ."]
     assert plan.start_command == "python custom.py"
+
+
+def test_langgraph_json_generates_monorepo_build_plan(tmp_path: Path) -> None:
+    project = tmp_path / "all_projects" / "project_one"
+    agent = project / "my_agent"
+    agent.mkdir(parents=True)
+    (tmp_path / "langgraph.json").write_text(
+        '{"graphs":{"first":"./all_projects/project_one/my_agent/main.py:graph"}}',
+        encoding="utf-8",
+    )
+    (project / "pyproject.toml").write_text(
+        "[tool.poetry]\nname='x'\nversion='0.1.0'\n[tool.poetry.dependencies]\npython='>=3.10,<3.13'\nlanggraph='^0.2.0'\n",
+        encoding="utf-8",
+    )
+    (agent / "main.py").write_text("graph = object()\n", encoding="utf-8")
+
+    profile, _, _ = scan_project(tmp_path)
+
+    assert profile.selected_adapter is not None
+    assert profile.selected_adapter["name"] == "langgraph:first"
+    plan = _selected_plan(tmp_path)
+    assert plan.framework == "LangGraph"
+    assert any("cd all_projects/project_one" in command for command in plan.install_commands)
+    assert "LANGGRAPH_GRAPH_LOADED first" in (plan.start_command or "")

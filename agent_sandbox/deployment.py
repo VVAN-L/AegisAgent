@@ -13,7 +13,7 @@ from typing import Any
 
 from .adapters import AdapterCandidate
 
-SANDBOX_VERSION = "2.0"
+SANDBOX_VERSION = "3.0"
 CACHE_PREFIX = "agent-sandbox-build"
 CACHE_KEEP = 20
 
@@ -148,6 +148,8 @@ def classify_build_failure(text: str) -> tuple[str, str, str]:
         return "dependency_resolution_failed", "The declared dependencies could not be resolved in the selected base image.", "Check Python/Node version constraints, lockfiles, or add sandbox.yaml with a compatible image."
     if "lockfile" in lowered or "frozen-lockfile" in lowered or "package-lock.json" in lowered and "out of sync" in lowered:
         return "lockfile_conflict", "The lockfile does not match the manifest.", "Regenerate the lockfile or allow a non-frozen install in sandbox.yaml."
+    if "not found" in lowered and "/opt/agent-venv" in lowered:
+        return "build_script_failed", "The generated build plan referenced the Python virtualenv before it existed.", "Regenerate the BuildPlan with Python virtualenv initialization before dependency commands."
     if "fatal error:" in lowered and (".h:" in lowered or "gcc" in lowered or "g++" in lowered) or "unable to find vcvarsall" in lowered:
         return "system_package_missing", "A native dependency needs system packages or compilers not present in the base image.", "Add system_packages or use a custom Dockerfile image with the required OS packages."
     if "postinstall" in lowered or "prepare" in lowered or "build failed" in lowered or "subprocess-exited-with-error" in lowered:
@@ -181,6 +183,10 @@ def _commands_for(root: Path, adapter: AdapterCandidate, options: BuildOptions) 
         return install, build
     if adapter.kind == "dockerfile":
         return [], []
+    if adapter.kind == "plan_python" or (adapter.kind == "llm_plan" and adapter.language == "Python"):
+        return ["python -m venv /opt/agent-venv", "/opt/agent-venv/bin/python -m pip install --upgrade pip setuptools wheel", *adapter.install], []
+    if adapter.kind.startswith("plan_") or adapter.kind == "llm_plan":
+        return adapter.install, []
     if adapter.language == "Python":
         return _python_build_commands(root, options), []
     if adapter.language == "Node.js":

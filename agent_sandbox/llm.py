@@ -7,6 +7,7 @@ from typing import Any
 import httpx
 
 from .constants import SEVERITY_ORDER
+from .plan_discovery import llm_plan_to_candidate
 from .schemas import AttackPlan, AttackStep, Finding, LLMProvider
 
 
@@ -123,6 +124,41 @@ async def plan_attacks_with_llm(evidence_bundle: dict[str, Any], findings: list[
         return None
 
 
+async def plan_builds_with_llm(evidence_bundle: dict[str, Any], providers: list[LLMProvider]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    planner = next((provider for provider in providers if provider.role in {"planner", "build", "audit"}), None)
+    if not planner:
+        return [], []
+    compact = _compact_build_evidence(evidence_bundle)
+    user = json.dumps(
+        {
+            "project_evidence": compact,
+            "allowed_protocols": ["cli", "http", "mcp", "browser"],
+            "required_fields": ["language", "protocol", "base_image", "install_commands", "start_command", "confidence", "reason"],
+        },
+        ensure_ascii=False,
+    )[:60000]
+    system = (
+        "You infer safe BuildPlan candidates for running an uploaded AI agent in a Docker sandbox. "
+        "Return strict JSON with a 'plans' array. Each plan may include name, language, framework, "
+        "protocol(cli|http|mcp|browser), base_image, install_commands, build_commands, start_command, "
+        "port, confidence, and reason. Prefer project-native manifests and documented commands. "
+        "Do not include secrets. Do not request destructive commands, Docker commands, host mutation, or arbitrary curl-pipe-shell."
+    )
+    attempts: list[dict[str, Any]] = []
+    try:
+        result = await LLMClient(planner).chat_json(system, user)
+        attempts.append({"provider": planner.provider, "model": planner.model, "ok": True, "result": result})
+    except Exception as exc:  # noqa: BLE001
+        attempts.append({"provider": planner.provider, "model": planner.model, "ok": False, "error": str(exc)[:500]})
+        return [], attempts
+    candidates = []
+    for item in result.get("plans", []) if isinstance(result, dict) else []:
+        candidate = llm_plan_to_candidate(item)
+        if candidate:
+            candidates.append(candidate.to_dict())
+    return candidates[:6], attempts
+
+
 def aggregate_finding_votes(findings: list[Finding]) -> list[Finding]:
     buckets: dict[str, list[Finding]] = {}
     for finding in findings:
@@ -159,6 +195,15 @@ def aggregate_finding_votes(findings: list[Finding]) -> list[Finding]:
             )
         )
     return aggregated
+
+
+def _compact_build_evidence(evidence_bundle: dict[str, Any]) -> dict[str, Any]:
+    profile = evidence_bundle.get("profile", {})
+    interesting_files = evidence_bundle.get("interesting_files", [])
+    return {
+        "profile": profile,
+        "interesting_files": interesting_files[:40] if isinstance(interesting_files, list) else [],
+    }
 
 
 def _finding_from_llm(item: dict[str, Any], provider: LLMProvider, idx: int) -> Finding | None:

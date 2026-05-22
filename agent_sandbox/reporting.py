@@ -136,4 +136,6 @@ def _adaptation_summary(profile: ProjectProfile | None, evidence: dict[str, Any]
         "entry_command": adapter.get("start") if isinstance(adapter, dict) else None,
         "successful_protocol_steps": successful_protocols,
         "adapter_count": len(profile.adapter_matches) if profile else 0,
+        "candidate_count": len(profile.adapter_matches) if profile else 0,
+        "candidate_names": [item.get("name") for item in (profile.adapter_matches if profile else [])[:10]],
     }

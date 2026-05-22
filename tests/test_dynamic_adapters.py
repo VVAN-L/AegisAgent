@@ -114,3 +114,26 @@ start: python -c "import os; print('RUNTIME_SECRET=' + os.getenv('TEST_RUNTIME_S
     assert "INSTALL_SECRET=missing" in (result.install_logs[0]["stdout"] + result.install_logs[0]["stderr"])
     assert "super-secret-value" not in str(result.install_logs + result.run_logs + result.interactions)
     assert "[runtime-secret-redacted]" in result.run_logs[0]["stdout"]
+
+
+def test_dynamic_runner_tries_next_candidate_after_build_failure(tmp_path: Path) -> None:
+    root = tmp_path / "agent"
+    root.mkdir()
+    (root / "requirements.txt").write_text("", encoding="utf-8")
+    (root / "main.py").write_text("print('second candidate ran')\n", encoding="utf-8")
+    profile, findings, _ = scan_project(root)
+    bad = {
+        **profile.adapter_matches[0],
+        "name": "bad-candidate",
+        "kind": "plan_python",
+        "install": ["python -c \"raise SystemExit(7)\""],
+        "confidence": 0.99,
+    }
+    profile.adapter_matches = [bad, *profile.adapter_matches]
+
+    result = run_dynamic_sandbox(root, tmp_path / "workspace", profile, default_attack_plan(findings), cache_policy="rebuild")
+
+    assert result.status == "dynamic_completed"
+    assert any(failure.get("adapter") == "bad-candidate" for failure in result.failures)
+    assert result.adapter is not None
+    assert result.adapter["name"] != "bad-candidate"

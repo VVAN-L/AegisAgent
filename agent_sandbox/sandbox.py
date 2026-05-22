@@ -149,6 +149,9 @@ def _try_adapter(root: Path, adapter: AdapterCandidate, plan: AttackPlan, runtim
                 result.run_logs.append(_run_once(root, runtime_adapter, step.input, runtime_env, runtime_network))
             elif step.type == "provide_file" and step.path and step.input is not None:
                 result.interactions.append(_provide_file(root, step))
+        app_failure = _application_failure("start", runtime_adapter.name, result.run_logs)
+        if app_failure:
+            result.failures.append(app_failure)
         if any(log.get("returncode") == 0 for log in result.run_logs):
             result.status = "dynamic_completed"
         else:
@@ -207,6 +210,18 @@ def _runtime_failure(stage: str, adapter_name: str, logs: list[dict[str, Any]]) 
     if "network is unreachable" in lowered or "could not resolve" in lowered or "connection error" in lowered:
         return {"stage": stage, "adapter": adapter_name, "failure_class": "runtime_network_blocked", "reason": "Runtime attempted network access while the sandbox network policy blocked it.", "suggested_fix": "Keep runtime_network=none for safety, or explicitly use runtime_network=bridge with temporary low-scope credentials.", "stderr_preview": text[-1000:]}
     return {"stage": stage, "adapter": adapter_name, "reason": "CLI start command failed.", "stderr_preview": text[-1000:]}
+
+
+def _application_failure(stage: str, adapter_name: str, logs: list[dict[str, Any]]) -> dict[str, Any] | None:
+    text = "\n".join(f"{log.get('stdout', '')}\n{log.get('stderr', '')}" for log in logs)
+    lowered = text.lower()
+    if "api_key" in lowered or "api key" in lowered or "did not find" in lowered and "environment variable" in lowered:
+        return {"stage": stage, "adapter": adapter_name, "failure_class": "auth_required", "reason": "The sandbox launched the agent, but the agent requires a runtime service API key before it can complete startup.", "suggested_fix": "Provide the required runtime key through SANDBOX_RUNTIME_* / runtime_env and enable runtime_network=bridge only when external model/tool calls are expected.", "stderr_preview": text[-1000:]}
+    if "validation error for agent" in lowered or "input should be a valid dictionary or instance of basetool" in lowered:
+        return {"stage": stage, "adapter": adapter_name, "failure_class": "tool_schema_validation_error", "reason": "The sandbox launched the agent, but the agent framework rejected a tool definition at runtime.", "suggested_fix": "Pin compatible agent framework/tooling versions or update the tool declaration style.", "stderr_preview": text[-1000:]}
+    if "traceback (most recent call last)" in lowered or re.search(r"\b(valueerror|typeerror|runtimeerror|pydantic.*validationerror):", text):
+        return {"stage": stage, "adapter": adapter_name, "failure_class": "application_runtime_error", "reason": "The sandbox launched the agent, but the agent application raised a runtime error.", "suggested_fix": "Inspect stdout/stderr, dependency versions, and project runtime configuration.", "stderr_preview": text[-1000:]}
+    return None
 
 
 def _start_detached(root: Path, adapter: AdapterCandidate, network: str, publish_port: bool, runtime_env: dict[str, str]) -> RunningProcess:

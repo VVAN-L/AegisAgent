@@ -49,6 +49,10 @@ def detect_adapters(root: Path, profile: Any) -> list[AdapterCandidate]:
             )
         ]
 
+    from .plan_discovery import discover_plan_candidates
+
+    candidates.extend(discover_plan_candidates(root, profile))
+
     if (root / "Dockerfile").exists():
         candidates.append(AdapterCandidate("dockerfile", "dockerfile", "Docker", None, "docker", "local-dockerfile", confidence=0.7, reason="Dockerfile exists."))
 

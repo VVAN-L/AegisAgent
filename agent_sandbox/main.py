@@ -13,7 +13,7 @@ from pydantic import ValidationError
 
 from .attack import default_attack_plan, validate_attack_plan
 from .ingest import IngestError, safe_extract_zip
-from .llm import audit_with_llms, plan_attacks_with_llm
+from .llm import audit_with_llms, plan_attacks_with_llm, plan_builds_with_llm
 from .reporting import build_report, merge_findings, report_to_json
 from .sandbox import run_dynamic_sandbox
 from .schemas import LLMProvider, RunSummary
@@ -27,7 +27,7 @@ STORE = Store(DATA_DIR / "runs.sqlite3")
 
 load_dotenv(BASE_DIR / ".env")
 
-app = FastAPI(title="Agent Sandbox Kernel", version="2.0.0")
+app = FastAPI(title="AegisAgent", version="3.0.0")
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -138,6 +138,14 @@ async def process_run(
             llm_status = "llm_enabled" if ok_count else "llm_failed"
             STORE.update_run(run_id, llm_status=llm_status)
             STORE.add_event(run_id, "llm_audit", "info", "LLM audit completed", {"ok": ok_count, "failed": len(audits) - ok_count, "findings": len(llm_findings)})
+            llm_plan_candidates, llm_plan_attempts = await plan_builds_with_llm(evidence_bundle, providers)
+            if llm_plan_candidates:
+                profile.adapter_matches = [*llm_plan_candidates, *profile.adapter_matches]
+                profile.run_candidates = profile.adapter_matches
+                profile.selected_adapter = profile.adapter_matches[0]
+                STORE.update_run(run_id, profile_json=profile.model_dump_json())
+            evidence["llm_build_plans"] = _sanitize_llm_build_plans(llm_plan_attempts, llm_plan_candidates)
+            STORE.add_event(run_id, "llm_build_plan", "info", "Optional LLM BuildPlan planning completed", {"candidates": len(llm_plan_candidates), "attempts": len(llm_plan_attempts)})
         evidence["llm_audits"] = _sanitize_llm_audits(audits)
 
         all_pre_dynamic_findings = merge_findings(rule_findings, llm_findings, {})
@@ -347,6 +355,25 @@ def _sanitize_llm_audits(audits: list[dict[str, Any]]) -> list[dict[str, Any]]:
             }
         )
     return cleaned
+
+
+def _sanitize_llm_build_plans(attempts: list[dict[str, Any]], candidates: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "attempts": _sanitize_llm_audits(attempts),
+        "candidate_count": len(candidates),
+        "candidates": [
+            {
+                "name": item.get("name"),
+                "kind": item.get("kind"),
+                "language": item.get("language"),
+                "framework": item.get("framework"),
+                "protocol": item.get("protocol"),
+                "confidence": item.get("confidence"),
+                "reason": item.get("reason"),
+            }
+            for item in candidates[:6]
+        ],
+    }
 
 
 def _requires_runtime_api_key(failures: list[dict[str, Any]], logs: list[dict[str, Any]]) -> bool:
