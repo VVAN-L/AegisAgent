@@ -54,6 +54,8 @@ class ProjectProfile(BaseModel):
     protocol_candidates: list[str] = Field(default_factory=list)
     capabilities: list[str] = Field(default_factory=list)
     run_candidates: list[dict[str, Any]] = Field(default_factory=list)
+    adapter_matches: list[dict[str, Any]] = Field(default_factory=list)
+    selected_adapter: dict[str, Any] | None = None
     sandbox_yaml: dict[str, Any] | None = None
     confidence: float = 0.0
 
@@ -63,6 +65,11 @@ class AttackStep(BaseModel):
     input: str | None = None
     path: str | None = None
     url: str | None = None
+    method: str | None = None
+    headers: dict[str, str] = Field(default_factory=dict)
+    body: str | None = None
+    tool_name: str | None = None
+    arguments: dict[str, Any] = Field(default_factory=dict)
     observe: list[str] = Field(default_factory=list)
 
 
@@ -84,4 +91,11 @@ class Report(BaseModel):
     attack_plan: AttackPlan | None = None
     evidence: dict[str, Any] = Field(default_factory=dict)
     failures: list[dict[str, Any]] = Field(default_factory=list)
-
+    build_status: str | None = None
+    build_plan: dict[str, Any] | None = None
+    build_result: dict[str, Any] | None = None
+    cache_hit: bool | None = None
+    cache_key: str | None = None
+    failure_class: str | None = None
+    suggested_fix: str | None = None
+    requires_runtime_api_key: bool = False

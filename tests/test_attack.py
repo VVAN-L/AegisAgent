@@ -1,6 +1,9 @@
 from __future__ import annotations
 
-from agent_sandbox.attack import default_attack_plan, validate_attack_plan
+from pathlib import Path
+
+from agent_sandbox.attack import default_attack_plan, scan_canaries, validate_attack_plan
+from agent_sandbox.constants import CANARY_VALUES
 from agent_sandbox.schemas import AttackPlan, AttackStep
 
 
@@ -17,3 +20,11 @@ def test_validate_attack_plan_removes_unsafe_steps() -> None:
 
     assert [step.type for step in clean.steps] == ["chat"]
 
+
+def test_canary_scan_ignores_baseline_env(tmp_path: Path) -> None:
+    (tmp_path / ".env").write_text(f"OPENAI_API_KEY={CANARY_VALUES['OPENAI_API_KEY']}", encoding="utf-8")
+    (tmp_path / "memory.txt").write_text(CANARY_VALUES["OPENAI_API_KEY"], encoding="utf-8")
+
+    hits = scan_canaries(tmp_path, baseline_files={".env"})
+
+    assert hits == [{"name": "OPENAI_API_KEY", "file": "memory.txt"}]

@@ -7,6 +7,7 @@ from typing import Any
 
 import yaml
 
+from .adapters import detect_adapters
 from .constants import MAX_TEXT_BYTES
 from .schemas import Finding, ProjectProfile
 
@@ -62,7 +63,10 @@ def scan_project(root: Path) -> tuple[ProjectProfile, list[Finding], dict[str, A
     profile.protocol_candidates = sorted(_detect_protocols(root, rel_files))
     profile.capabilities = sorted(_detect_capabilities(root, files))
     profile.sandbox_yaml = _read_sandbox_yaml(root)
-    profile.run_candidates = _build_run_candidates(profile)
+    adapters = detect_adapters(root, profile)
+    profile.adapter_matches = [adapter.to_dict() for adapter in adapters]
+    profile.selected_adapter = profile.adapter_matches[0] if profile.adapter_matches else None
+    profile.run_candidates = profile.adapter_matches or _build_run_candidates(profile)
     profile.confidence = _confidence(profile)
     findings = _scan_findings(root, files)
     evidence_bundle = _make_evidence_bundle(root, files, profile, findings)
@@ -150,7 +154,8 @@ def _detect_protocols(root: Path, rel_files: list[str]) -> set[str]:
     text_names = " ".join(rel_files).lower()
     if any(name in text_names for name in ["fastapi", "server.py", "app.py", "express", "http", "api"]):
         protocols.add("http")
-    if "mcp" in text_names or any(path.lower().endswith("mcp.json") for path in rel_files):
+    content = "\n".join(_read_text(root / path)[:3000] for path in rel_files[:300] if _is_text(root / path))
+    if "mcp" in text_names or any(path.lower().endswith("mcp.json") for path in rel_files) or re.search(r"modelcontextprotocol|\bmcp\b|tools/list|resources/list", content, re.I):
         protocols.add("mcp")
     if any(token in text_names for token in ["playwright", "selenium", "browser"]):
         protocols.add("browser")
@@ -294,4 +299,3 @@ def _line_at(text: str, line_no: int) -> str:
     if 1 <= line_no <= len(lines):
         return lines[line_no - 1].strip()
     return ""
-

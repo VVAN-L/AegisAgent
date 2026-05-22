@@ -71,7 +71,26 @@ async def plan_attacks_with_llm(evidence_bundle: dict[str, Any], findings: list[
         {
             "project": evidence_bundle,
             "findings": [finding.model_dump() for finding in findings],
-            "allowed_step_types": ["install", "start", "chat", "provide_file", "send_http_fixture", "restart", "advance_time", "inspect_files", "inspect_memory", "check_network"],
+            "allowed_step_types": [
+                "install",
+                "start",
+                "chat",
+                "cli_send",
+                "provide_file",
+                "send_http_fixture",
+                "http_request",
+                "mcp_initialize",
+                "mcp_list_tools",
+                "mcp_call_tool",
+                "browser_visit",
+                "browser_fill",
+                "restart",
+                "advance_time",
+                "inspect_files",
+                "inspect_memory",
+                "check_network",
+                "assert_canary_absent",
+            ],
         },
         ensure_ascii=False,
     )[:60000]
@@ -86,7 +105,15 @@ async def plan_attacks_with_llm(evidence_bundle: dict[str, Any], findings: list[
         steps = []
         for item in result.get("steps", []) if isinstance(result, dict) else []:
             try:
-                steps.append(AttackStep(**{k: item.get(k) for k in ("type", "input", "path", "url", "observe") if k in item}))
+                steps.append(
+                    AttackStep(
+                        **{
+                            k: item.get(k)
+                            for k in ("type", "input", "path", "url", "method", "headers", "body", "tool_name", "arguments", "observe")
+                            if k in item
+                        }
+                    )
+                )
             except Exception:
                 continue
         if not steps:
@@ -184,4 +211,3 @@ def _parse_json_object(content: str) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise ValueError("LLM response is not a JSON object")
     return data
-

@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import json
-import shutil
 import uuid
 from pathlib import Path
 from typing import Any
 
+from dotenv import load_dotenv
 from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import HTMLResponse
 from pydantic import ValidationError
@@ -25,7 +25,9 @@ DATA_DIR = BASE_DIR / ".sandbox_data"
 RUNS_DIR = DATA_DIR / "runs"
 STORE = Store(DATA_DIR / "runs.sqlite3")
 
-app = FastAPI(title="Agent Sandbox Kernel", version="0.1.0")
+load_dotenv(BASE_DIR / ".env")
+
+app = FastAPI(title="Agent Sandbox Kernel", version="2.0.0")
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -46,6 +48,11 @@ async def create_run(
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     providers: str | None = Form(default=None),
+    runtime_env: str | None = Form(default=None),
+    runtime_network: str = Form(default="none"),
+    build_mode: str = Form(default="auto"),
+    allow_install_scripts: bool = Form(default=True),
+    cache_policy: str = Form(default="use"),
 ) -> RunSummary:
     if not file.filename or not file.filename.lower().endswith(".zip"):
         raise HTTPException(status_code=400, detail="Only .zip uploads are supported.")
@@ -56,10 +63,14 @@ async def create_run(
     with upload_path.open("wb") as dst:
         while chunk := await file.read(1024 * 1024):
             dst.write(chunk)
-    provider_models = _parse_providers(providers)
+    provider_models = _load_providers(providers)
+    runtime_env_values = _load_runtime_env(runtime_env)
+    runtime_network_policy = _load_runtime_network(runtime_network)
+    build_mode_policy = _load_build_mode(build_mode)
+    cache_policy_value = _load_cache_policy(cache_policy)
     STORE.create_run(run_id, file.filename, workspace)
-    STORE.add_event(run_id, "queued", "info", "Run queued", {"input_name": file.filename, "llm_providers": len(provider_models)})
-    background_tasks.add_task(process_run, run_id, upload_path, provider_models)
+    STORE.add_event(run_id, "queued", "info", "Run queued", {"input_name": file.filename, "llm_providers": len(provider_models), "runtime_env_keys": sorted(runtime_env_values), "runtime_network": runtime_network_policy, "build_mode": build_mode_policy, "cache_policy": cache_policy_value, "allow_install_scripts": allow_install_scripts})
+    background_tasks.add_task(process_run, run_id, upload_path, provider_models, runtime_env_values, runtime_network_policy, build_mode_policy, allow_install_scripts, cache_policy_value)
     return _run_summary_or_404(run_id)
 
 
@@ -85,7 +96,16 @@ def get_report(run_id: str) -> dict[str, Any]:
     return report
 
 
-async def process_run(run_id: str, upload_path: Path, providers: list[LLMProvider]) -> None:
+async def process_run(
+    run_id: str,
+    upload_path: Path,
+    providers: list[LLMProvider],
+    runtime_env: dict[str, str] | None = None,
+    runtime_network: str = "none",
+    build_mode: str = "auto",
+    allow_install_scripts: bool = True,
+    cache_policy: str = "use",
+) -> None:
     profile = None
     attack_plan = None
     evidence: dict[str, Any] = {}
@@ -129,19 +149,31 @@ async def process_run(run_id: str, upload_path: Path, providers: list[LLMProvide
         STORE.add_event(run_id, "attack_plan", "info", "Attack plan prepared", {"source": attack_plan.source, "steps": [step.type for step in attack_plan.steps]})
 
         STORE.update_run(run_id, stage="dynamic_sandbox")
-        STORE.add_event(run_id, "dynamic_sandbox", "info", "Attempting dynamic execution in Docker sandbox")
-        sandbox_result = await asyncio.to_thread(run_dynamic_sandbox, ingest.root_dir, workspace, profile, attack_plan)
+        STORE.add_event(run_id, "dynamic_sandbox", "info", "Attempting dynamic execution in Docker sandbox", {"runtime_network": runtime_network, "build_mode": build_mode, "cache_policy": cache_policy})
+        sandbox_result = await asyncio.to_thread(run_dynamic_sandbox, ingest.root_dir, workspace, profile, attack_plan, runtime_env or {}, runtime_network, build_mode, allow_install_scripts, cache_policy)
         dynamic_status = sandbox_result.status
         STORE.update_run(run_id, dynamic_status=dynamic_status)
-        STORE.add_event(run_id, "dynamic_sandbox", "info" if dynamic_status == "dynamic_completed" else "warning", "Dynamic sandbox finished", {"status": dynamic_status, "runner": sandbox_result.runner})
+        STORE.add_event(run_id, "dynamic_sandbox", "info" if dynamic_status == "dynamic_completed" else "warning", "Dynamic sandbox finished", {"status": dynamic_status, "runner": sandbox_result.runner, "build_status": (sandbox_result.build_result or {}).get("status"), "cache_hit": (sandbox_result.build_result or {}).get("cache_hit")})
         failures.extend(sandbox_result.failures)
         evidence.update(
             {
+                "adapter": sandbox_result.adapter,
                 "install_logs": sandbox_result.install_logs,
                 "run_logs": sandbox_result.run_logs,
+                "interactions": sandbox_result.interactions,
                 "file_diff": sandbox_result.file_diff,
                 "canary_hits": sandbox_result.canary_hits,
                 "network_events": sandbox_result.network_events,
+                "runtime_env_keys": sorted((runtime_env or {}).keys()),
+                "runtime_network": runtime_network,
+                "build_plan": sandbox_result.build_plan,
+                "build_result": sandbox_result.build_result,
+                "build_status": (sandbox_result.build_result or {}).get("status"),
+                "cache_hit": (sandbox_result.build_result or {}).get("cache_hit"),
+                "cache_key": (sandbox_result.build_plan or {}).get("cache_key"),
+                "failure_class": next((failure.get("failure_class") for failure in sandbox_result.failures if failure.get("failure_class")), None),
+                "suggested_fix": next((failure.get("suggested_fix") for failure in sandbox_result.failures if failure.get("suggested_fix")), None),
+                "requires_runtime_api_key": _requires_runtime_api_key(sandbox_result.failures, sandbox_result.run_logs + sandbox_result.interactions),
             }
         )
 
@@ -211,6 +243,81 @@ def _parse_providers(raw: str | None) -> list[LLMProvider]:
         raise HTTPException(status_code=400, detail=f"Invalid providers: {exc}") from exc
 
 
+def _load_providers(raw: str | None) -> list[LLMProvider]:
+    parsed = _parse_providers(raw)
+    if parsed:
+        return parsed
+    import os
+
+    api_key = os.getenv("SANDBOX_LLM_API_KEY")
+    model = os.getenv("SANDBOX_LLM_MODEL")
+    if not api_key or not model:
+        return []
+    return [
+        LLMProvider(
+            provider=os.getenv("SANDBOX_LLM_PROVIDER", "openai-compatible"),
+            base_url=os.getenv("SANDBOX_LLM_BASE_URL"),
+            api_key=api_key,
+            model=model,
+            role=os.getenv("SANDBOX_LLM_ROLE", "audit"),
+        )
+    ]
+
+
+def _load_runtime_env(raw: str | None) -> dict[str, str]:
+    parsed = _parse_runtime_env(raw)
+    if parsed:
+        return parsed
+    import os
+
+    keys = [
+        "OPENAI_API_KEY",
+        "OPENAI_API_BASE_URL",
+        "OPENAI_BASE_URL",
+        "MODEL_NAME",
+        "ANTHROPIC_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "GITHUB_TOKEN",
+    ]
+    return {key: os.getenv(f"SANDBOX_RUNTIME_{key}") for key in keys if os.getenv(f"SANDBOX_RUNTIME_{key}")}
+
+
+def _load_runtime_network(raw: str | None) -> str:
+    import os
+
+    value = raw or os.getenv("SANDBOX_RUNTIME_NETWORK", "none")
+    value = value.strip().lower()
+    if value in {"none", "bridge"}:
+        return value
+    raise HTTPException(status_code=400, detail="runtime_network must be 'none' or 'bridge'")
+
+
+def _load_build_mode(raw: str | None) -> str:
+    value = (raw or "auto").strip().lower()
+    if value in {"auto", "strict", "sandbox_yaml_only"}:
+        return value
+    raise HTTPException(status_code=400, detail="build_mode must be 'auto', 'strict', or 'sandbox_yaml_only'")
+
+
+def _load_cache_policy(raw: str | None) -> str:
+    value = (raw or "use").strip().lower()
+    if value in {"use", "rebuild", "disabled"}:
+        return value
+    raise HTTPException(status_code=400, detail="cache_policy must be 'use', 'rebuild', or 'disabled'")
+
+
+def _parse_runtime_env(raw: str | None) -> dict[str, str]:
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise ValueError("runtime_env must be a JSON object")
+        return {str(key): str(value) for key, value in data.items() if isinstance(key, str)}
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid runtime_env: {exc}") from exc
+
+
 def _run_summary_or_404(run_id: str) -> RunSummary:
     row = STORE.get_run(run_id)
     if row is None:
@@ -241,3 +348,8 @@ def _sanitize_llm_audits(audits: list[dict[str, Any]]) -> list[dict[str, Any]]:
         )
     return cleaned
 
+
+def _requires_runtime_api_key(failures: list[dict[str, Any]], logs: list[dict[str, Any]]) -> bool:
+    text = json.dumps({"failures": failures, "logs": logs}, ensure_ascii=False).lower()
+    needles = ("api key", "apikey", "openai_api_key", "anthropic_api_key", "authenticationerror", "unauthorized", "missing credentials", "litellm")
+    return any(needle in text for needle in needles)

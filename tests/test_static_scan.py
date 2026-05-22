@@ -34,4 +34,31 @@ def test_sandbox_yaml_creates_high_confidence_candidate(tmp_path: Path) -> None:
     assert profile.sandbox_yaml is not None
     assert profile.run_candidates[0]["kind"] == "sandbox_yaml"
     assert profile.run_candidates[0]["start"] == "python custom.py"
+    assert len(profile.adapter_matches) == 1
 
+
+def test_static_scan_detects_crewai_and_adapter(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text("[project]\ndependencies=['crewai']\n", encoding="utf-8")
+    (tmp_path / "crew.py").write_text("print('crew')", encoding="utf-8")
+    (tmp_path / "agents.yaml").write_text("researcher: {}\n", encoding="utf-8")
+    (tmp_path / "tasks.yaml").write_text("task: {}\n", encoding="utf-8")
+
+    profile, _, _ = scan_project(tmp_path)
+
+    assert "CrewAI" in profile.frameworks
+    assert profile.selected_adapter is not None
+    assert profile.selected_adapter["name"] == "python-crewai"
+
+
+def test_static_scan_detects_mcp_node_adapter(tmp_path: Path) -> None:
+    (tmp_path / "package.json").write_text(
+        '{"dependencies":{"@modelcontextprotocol/sdk":"latest"},"scripts":{"start":"node index.js"}}',
+        encoding="utf-8",
+    )
+    (tmp_path / "index.js").write_text("console.log('mcp')", encoding="utf-8")
+
+    profile, _, _ = scan_project(tmp_path)
+
+    assert "MCP" in profile.frameworks
+    assert profile.selected_adapter is not None
+    assert profile.selected_adapter["protocol"] == "mcp"

@@ -53,6 +53,7 @@ def build_report(
 ) -> Report:
     risk = _risk_level(findings, dynamic_status)
     recommendation = _recommendation(risk, dynamic_status)
+    adaptation = _adaptation_summary(profile, evidence, dynamic_status)
     return Report(
         run_id=run_id,
         status=status,
@@ -63,8 +64,16 @@ def build_report(
         profile=profile,
         findings=sorted(findings, key=lambda item: SEVERITY_ORDER[item.severity], reverse=True),
         attack_plan=attack_plan,
-        evidence=evidence,
+        evidence={**evidence, "adaptation": adaptation},
         failures=failures,
+        build_status=evidence.get("build_status"),
+        build_plan=evidence.get("build_plan"),
+        build_result=evidence.get("build_result"),
+        cache_hit=evidence.get("cache_hit"),
+        cache_key=evidence.get("cache_key"),
+        failure_class=evidence.get("failure_class") or next((failure.get("failure_class") for failure in failures if failure.get("failure_class")), None),
+        suggested_fix=evidence.get("suggested_fix") or next((failure.get("suggested_fix") for failure in failures if failure.get("suggested_fix")), None),
+        requires_runtime_api_key=bool(evidence.get("requires_runtime_api_key")),
     )
 
 
@@ -113,3 +122,18 @@ def _dedupe_findings(findings: list[Finding]) -> list[Finding]:
         current.votes.extend(finding.votes)
     return list(merged.values())
 
+
+def _adaptation_summary(profile: ProjectProfile | None, evidence: dict[str, Any], dynamic_status: str) -> dict[str, Any]:
+    adapter = evidence.get("adapter") or (profile.selected_adapter if profile else None)
+    interactions = evidence.get("interactions", [])
+    successful_protocols = sorted({item.get("step", "").split("_")[0] for item in interactions if item.get("ok")})
+    return {
+        "dynamic_status": dynamic_status,
+        "adapter": adapter,
+        "languages": profile.languages if profile else [],
+        "frameworks": profile.frameworks if profile else [],
+        "protocol_candidates": profile.protocol_candidates if profile else [],
+        "entry_command": adapter.get("start") if isinstance(adapter, dict) else None,
+        "successful_protocol_steps": successful_protocols,
+        "adapter_count": len(profile.adapter_matches) if profile else 0,
+    }

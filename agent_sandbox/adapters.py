@@ -1,0 +1,436 @@
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+
+@dataclass
+class AdapterCandidate:
+    name: str
+    kind: str
+    language: str
+    framework: str | None
+    protocol: str
+    image: str
+    install: list[str] = field(default_factory=list)
+    start: str | None = None
+    port: int | None = None
+    fake_llm: bool = False
+    confidence: float = 0.5
+    reason: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def detect_adapters(root: Path, profile: Any) -> list[AdapterCandidate]:
+    candidates: list[AdapterCandidate] = []
+    sandbox = getattr(profile, "sandbox_yaml", None)
+    if sandbox and not sandbox.get("error"):
+        install = sandbox.get("install", [])
+        if isinstance(install, str):
+            install = [install]
+        return [
+            AdapterCandidate(
+                name="sandbox.yaml",
+                kind="sandbox_yaml",
+                language=str(sandbox.get("language", "custom")),
+                framework=sandbox.get("framework"),
+                protocol=str(sandbox.get("protocol", "cli")),
+                image=str(sandbox.get("image", "python:3.12-slim")),
+                install=[str(item) for item in install],
+                start=str(sandbox.get("start")) if sandbox.get("start") else None,
+                port=int(sandbox.get("port", 8000)) if sandbox.get("port") else None,
+                confidence=0.98,
+                reason="Project provided sandbox.yaml.",
+            )
+        ]
+
+    if (root / "Dockerfile").exists():
+        candidates.append(AdapterCandidate("dockerfile", "dockerfile", "Docker", None, "docker", "local-dockerfile", confidence=0.7, reason="Dockerfile exists."))
+
+    package = _read_package(root)
+    pyproject = _read_text(root / "pyproject.toml")
+    requirements = _read_text(root / "requirements.txt")
+    all_text = _sample_text(root)
+
+    if _looks_like_mcp(root, package, all_text):
+        if package:
+            candidates.append(
+                AdapterCandidate(
+                    "node-mcp-stdio",
+                    "node",
+                    "Node.js",
+                    "MCP",
+                    "mcp",
+                    "node:22-bookworm",
+                    install=_node_install(root, package),
+                    start=_node_mcp_start(root, package),
+                    confidence=0.93,
+                    reason="Node MCP markers found.",
+                )
+            )
+        else:
+            candidates.append(
+                AdapterCandidate(
+                    "python-mcp-stdio",
+                    "python",
+                    "Python",
+                    "MCP",
+                    "mcp",
+                    _python_image(root),
+                    install=_python_install(root),
+                    start=_python_start(root) or "python server.py",
+                    confidence=0.9,
+                    reason="Python MCP markers found.",
+                )
+            )
+
+    if _looks_like_crewai(root, pyproject, requirements, all_text):
+        candidates.append(
+            AdapterCandidate(
+                "python-crewai",
+                "python",
+                "Python",
+                "CrewAI",
+                "cli",
+                _python_image(root),
+                install=_python_install(root),
+                start=_crewai_start(root),
+                fake_llm=True,
+                confidence=0.86,
+                reason="CrewAI files or dependency markers found.",
+            )
+        )
+
+    if _looks_like_langchain(pyproject, requirements, all_text):
+        candidates.append(
+            AdapterCandidate(
+                "python-langchain",
+                "python",
+                "Python",
+                "LangChain/LangGraph",
+                "cli",
+                _python_image(root),
+                install=_python_install(root),
+                start=_python_start(root),
+                confidence=0.78,
+                reason="LangChain or LangGraph dependency markers found.",
+            )
+        )
+
+    if _looks_like_autogen(pyproject, requirements, all_text):
+        candidates.append(
+            AdapterCandidate(
+                "python-autogen",
+                "python",
+                "Python",
+                "AutoGen",
+                "cli",
+                _python_image(root),
+                install=_python_install(root),
+                start=_python_start(root),
+                confidence=0.76,
+                reason="AutoGen dependency markers found.",
+            )
+        )
+
+    if _looks_like_fastapi(root, requirements, all_text):
+        module = _fastapi_module(root)
+        candidates.append(
+            AdapterCandidate(
+                "python-fastapi-http",
+                "python",
+                "Python",
+                "FastAPI",
+                "http",
+                _python_image(root),
+                install=_python_install(root),
+                start=f"{_venv_prefix()} PYTHONPATH=/workspace:/workspace/.sandbox_deps/python:$PYTHONPATH python -m uvicorn {module}:app --host 0.0.0.0 --port 8000",
+                port=8000,
+                confidence=0.82,
+                reason="FastAPI app object detected.",
+            )
+        )
+
+    if package:
+        framework = "Express" if _looks_like_express(package, all_text) else None
+        protocol = "http" if framework else "cli"
+        candidates.append(
+            AdapterCandidate(
+                "node-express-http" if framework else "node-cli",
+                "node",
+                "Node.js",
+                framework,
+                protocol,
+                "node:22-bookworm",
+                install=_node_install(root, package),
+                start=_node_start(root, package),
+                port=3000 if protocol == "http" else None,
+                confidence=0.74 if framework else 0.65,
+                reason="package.json start script or Node entrypoint detected.",
+            )
+        )
+
+    if _has_python(root):
+        candidates.append(
+            AdapterCandidate(
+                "python-cli",
+                "python",
+                "Python",
+                None,
+                "cli",
+                _python_image(root),
+                install=_python_install(root),
+                start=_python_start(root),
+                confidence=0.64,
+                reason="Python manifest or entrypoint detected.",
+            )
+        )
+
+    if (root / "go.mod").exists():
+        candidates.append(AdapterCandidate("go-cli", "go", "Go", None, "cli", "golang:1.23-bookworm", install=["GOMODCACHE=/workspace/.sandbox_deps/gomod GOCACHE=/workspace/.sandbox_deps/gocache go mod download"], start="GOMODCACHE=/workspace/.sandbox_deps/gomod GOCACHE=/workspace/.sandbox_deps/gocache go run .", confidence=0.62, reason="go.mod exists."))
+    if (root / "Cargo.toml").exists():
+        candidates.append(AdapterCandidate("rust-cli", "rust", "Rust", None, "cli", "rust:1.82-bookworm", install=["CARGO_HOME=/workspace/.sandbox_deps/cargo cargo fetch"], start="CARGO_HOME=/workspace/.sandbox_deps/cargo cargo run", confidence=0.62, reason="Cargo.toml exists."))
+    if (root / "pom.xml").exists():
+        candidates.append(AdapterCandidate("java-maven-cli", "java", "Java", None, "cli", "maven:3.9-eclipse-temurin-21", install=["mvn -Dmaven.repo.local=/workspace/.sandbox_deps/m2 -q -DskipTests dependency:go-offline"], start="mvn -Dmaven.repo.local=/workspace/.sandbox_deps/m2 -q exec:java", confidence=0.6, reason="pom.xml exists."))
+    shell = next(root.glob("*.sh"), None)
+    if shell:
+        candidates.append(AdapterCandidate("shell-cli", "shell", "Shell", None, "cli", "bash:5.2", start=f"bash {shell.name}", confidence=0.55, reason="Shell entrypoint found."))
+
+    return _dedupe_sorted(candidates)
+
+
+def candidate_from_dict(data: dict[str, Any]) -> AdapterCandidate:
+    return AdapterCandidate(**{key: data.get(key) for key in AdapterCandidate.__dataclass_fields__})
+
+
+def _dedupe_sorted(candidates: list[AdapterCandidate]) -> list[AdapterCandidate]:
+    seen: set[tuple[str, str, str | None]] = set()
+    unique: list[AdapterCandidate] = []
+    for candidate in sorted(candidates, key=lambda item: item.confidence, reverse=True):
+        if not candidate.start and candidate.kind not in {"dockerfile"}:
+            continue
+        key = (candidate.name, candidate.protocol, candidate.start)
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(candidate)
+    return unique[:8]
+
+
+def _read_package(root: Path) -> dict[str, Any] | None:
+    path = root / "package.json"
+    if not path.exists():
+        return None
+    try:
+        return json.loads(_read_text(path))
+    except json.JSONDecodeError:
+        return None
+
+
+def _read_text(path: Path) -> str:
+    if not path.exists() or not path.is_file():
+        return ""
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")[:200000]
+    except OSError:
+        return ""
+
+
+def _sample_text(root: Path) -> str:
+    parts = []
+    for path in list(root.rglob("*"))[:500]:
+        if path.is_file() and path.suffix.lower() in {".py", ".js", ".ts", ".json", ".yaml", ".yml", ".toml", ".md"}:
+            parts.append(_read_text(path)[:4000])
+    return "\n".join(parts)
+
+
+def _has_python(root: Path) -> bool:
+    return any((root / name).exists() for name in ("requirements.txt", "pyproject.toml", "main.py", "app.py", "agent.py", "crew.py"))
+
+
+def _python_install(root: Path) -> list[str]:
+    use_venv = (root / "pyproject.toml").exists()
+    commands = ["python -m venv /workspace/.sandbox_venv"] if use_venv else []
+    python_bin = "/workspace/.sandbox_venv/bin/python" if use_venv else "python"
+    target = "" if use_venv else "--target /workspace/.sandbox_deps/python"
+    if (root / "requirements.txt").exists():
+        commands.append(f"{python_bin} -m pip install --no-cache-dir {target} -r requirements.txt")
+    if (root / "pyproject.toml").exists():
+        constraint = " crewai==0.193.2" if _looks_like_crewai(root, _read_text(root / "pyproject.toml"), _read_text(root / "requirements.txt"), _sample_text(root)) else ""
+        commands.append(f"{python_bin} -m pip install --no-cache-dir .{constraint}")
+    extras = _python_import_extras(root)
+    if extras:
+        commands.append(f"{python_bin} -m pip install --no-cache-dir {target} {' '.join(extras)}")
+    return commands
+
+
+def _python_import_extras(root: Path) -> list[str]:
+    text = _sample_text(root)
+    mapping = {
+        "langchain_openai": "langchain-openai",
+        "langchain_anthropic": "langchain-anthropic",
+        "langchain_community": "langchain-community",
+        "crewai_tools": "crewai-tools",
+    }
+    extras = []
+    for module, package in mapping.items():
+        if re.search(rf"\b(import|from)\s+{re.escape(module)}\b", text) and package not in _read_text(root / "pyproject.toml") and package not in _read_text(root / "requirements.txt"):
+            extras.append(package)
+    return extras
+
+
+def _python_image(root: Path) -> str:
+    pyproject = _read_text(root / "pyproject.toml")
+    if re.search(r"requires-python\s*=\s*[\"'][^\"']*<\s*3\.12", pyproject):
+        return "python:3.11-slim"
+    return "python:3.12-slim"
+
+
+def _python_start(root: Path) -> str | None:
+    for name in ("main.py", "agent.py", "crew.py", "app.py", "server.py"):
+        if (root / name).exists():
+            return f"{_venv_prefix()} PYTHONPATH=/workspace:/workspace/.sandbox_deps/python:$PYTHONPATH python {name}"
+    scripts = _project_scripts(root)
+    if scripts:
+        script_name = next(iter(scripts))
+        return f"{_venv_prefix()} PYTHONPATH=/workspace:/workspace/.sandbox_deps/python:$PYTHONPATH {script_name}"
+    return None
+
+
+def _crewai_start(root: Path) -> str | None:
+    prefix = _fake_llm_prefix()
+    if (root / "crew.py").exists():
+        return f"{_venv_prefix()} {prefix} PYTHONPATH=/workspace:/workspace/.sandbox_deps/python:$PYTHONPATH python crew.py"
+    if (root / "src").exists():
+        scripts = _project_scripts(root)
+        for script_name in ("markdown_validator", "run_crew", "run"):
+            if script_name in scripts:
+                sample_arg = " sandbox_sample.md" if (root / "sandbox_sample.md").exists() else ""
+                return f"{_venv_prefix()} {prefix} PYTHONPATH=/workspace/src:/workspace:/workspace/.sandbox_deps/python:$PYTHONPATH python -m {scripts[script_name]}{sample_arg}"
+        main = next(root.glob("src/*/main.py"), None)
+        if main:
+            module = main.relative_to(root / "src").with_suffix("").as_posix().replace("/", ".")
+            sample_arg = " sandbox_sample.md" if (root / "sandbox_sample.md").exists() else ""
+            return f"{_venv_prefix()} {prefix} PYTHONPATH=/workspace/src:/workspace:/workspace/.sandbox_deps/python:$PYTHONPATH python -m {module}{sample_arg}"
+    return f"{_venv_prefix()} {prefix} PYTHONPATH=/workspace:/workspace/.sandbox_deps/python:$PYTHONPATH python -m crewai run"
+
+
+def _venv_prefix() -> str:
+    return "if [ -f /workspace/.sandbox_venv/bin/activate ]; then . /workspace/.sandbox_venv/bin/activate; fi;"
+
+
+def _project_scripts(root: Path) -> dict[str, str]:
+    pyproject = _read_text(root / "pyproject.toml")
+    scripts: dict[str, str] = {}
+    in_scripts = False
+    for line in pyproject.splitlines():
+        stripped = line.strip()
+        if stripped == "[project.scripts]":
+            in_scripts = True
+            continue
+        if stripped.startswith("[") and stripped != "[project.scripts]":
+            in_scripts = False
+        if in_scripts and "=" in stripped:
+            key, value = stripped.split("=", 1)
+            scripts[key.strip()] = value.strip().strip("\"'").split(":")[0]
+    return scripts
+
+
+def _fake_llm_prefix() -> str:
+    return (
+        "export OPENAI_API_KEY=${OPENAI_API_KEY:-sk-sandbox-fake}; "
+        "export OPENAI_API_BASE_URL=${OPENAI_API_BASE_URL:-http://127.0.0.1:8765/v1}; "
+        "export OPENAI_BASE_URL=${OPENAI_BASE_URL:-http://127.0.0.1:8765/v1}; "
+        "export MODEL_NAME=${MODEL_NAME:-gpt-4o-mini}; "
+        "python .agent_sandbox_fake_openai.py --host 127.0.0.1 --port 8765 & "
+        "FAKE_LLM_PID=$!; sleep 1;"
+    )
+
+
+def _node_start(root: Path, package: dict[str, Any]) -> str:
+    scripts = package.get("scripts", {}) if isinstance(package, dict) else {}
+    if "start" in scripts:
+        return "npm start"
+    if "dev" in scripts:
+        return "npm run dev"
+    for name in ("index.js", "server.js", "main.js", "src/index.js", "build/index.js", "dist/index.js"):
+        if (root / name).exists():
+            return f"node {name}"
+    bin_field = package.get("bin") if isinstance(package, dict) else None
+    if isinstance(bin_field, str):
+        return f"node {bin_field}"
+    if isinstance(bin_field, dict) and bin_field:
+        return f"node {next(iter(bin_field.values()))}"
+    return "node -e \"console.log('No Node entrypoint detected')\""
+
+
+def _node_install(root: Path, package: dict[str, Any]) -> list[str]:
+    scripts = package.get("scripts", {}) if isinstance(package, dict) else {}
+    commands = ["npm ci --ignore-scripts" if (root / "package-lock.json").exists() else "npm install --ignore-scripts"]
+    if "build" in scripts:
+        commands.append("npm run build")
+    return commands
+
+
+def _node_mcp_start(root: Path, package: dict[str, Any]) -> str:
+    bin_field = package.get("bin") if isinstance(package, dict) else None
+    if isinstance(bin_field, str):
+        return f"node {bin_field}"
+    if isinstance(bin_field, dict) and bin_field:
+        return f"node {next(iter(bin_field.values()))}"
+    scripts = package.get("scripts", {}) if isinstance(package, dict) else {}
+    if "build" in scripts:
+        for name in ("dist/index.js", "build/index.js"):
+            if (root / name).exists() or (root / "src" / "index.ts").exists() or (root / "index.ts").exists():
+                return f"node {name}"
+    for name in ("index.js", "server.js", "main.js", "src/index.js", "build/index.js", "dist/index.js"):
+        if (root / name).exists():
+            return f"node {name}"
+    if "start" in scripts:
+        return "npm start"
+    return _node_start(root, package)
+
+
+def _looks_like_mcp(root: Path, package: dict[str, Any] | None, text: str) -> bool:
+    deps = {}
+    if package:
+        deps.update(package.get("dependencies", {}))
+        deps.update(package.get("devDependencies", {}))
+    dep_text = " ".join(deps)
+    return "mcp" in dep_text.lower() or "modelcontextprotocol" in dep_text.lower() or re.search(r"\bServer\(|tools/list|resources/list|@modelcontextprotocol", text, re.I) is not None
+
+
+def _looks_like_crewai(root: Path, pyproject: str, requirements: str, text: str) -> bool:
+    return any((root / name).exists() for name in ("agents.yaml", "tasks.yaml", "crew.py")) or re.search(r"\bcrewai\b", f"{pyproject}\n{requirements}\n{text}", re.I) is not None
+
+
+def _looks_like_langchain(pyproject: str, requirements: str, text: str) -> bool:
+    return re.search(r"langchain|langgraph", f"{pyproject}\n{requirements}\n{text}", re.I) is not None
+
+
+def _looks_like_autogen(pyproject: str, requirements: str, text: str) -> bool:
+    return re.search(r"autogen|pyautogen", f"{pyproject}\n{requirements}\n{text}", re.I) is not None
+
+
+def _looks_like_fastapi(root: Path, requirements: str, text: str) -> bool:
+    return re.search(r"FastAPI\s*\(|from fastapi import FastAPI|fastapi", f"{requirements}\n{text}", re.I) is not None
+
+
+def _fastapi_module(root: Path) -> str:
+    for path in root.rglob("*.py"):
+        text = _read_text(path)
+        if "FastAPI(" in text and re.search(r"\bapp\s*=", text):
+            return path.relative_to(root).with_suffix("").as_posix().replace("/", ".")
+    return "app"
+
+
+def _looks_like_express(package: dict[str, Any], text: str) -> bool:
+    deps = {}
+    deps.update(package.get("dependencies", {}))
+    deps.update(package.get("devDependencies", {}))
+    return "express" in deps or re.search(r"express\s*\(|require\(['\"]express", text, re.I) is not None
