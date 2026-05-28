@@ -11,9 +11,11 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from . import image_reserve
 from .adapters import AdapterCandidate
+from .image_reserve import OFFICIAL_IMAGES
 
-SANDBOX_VERSION = "3.0"
+SANDBOX_VERSION = "4.0"
 CACHE_PREFIX = "agent-sandbox-build"
 CACHE_KEEP = 20
 
@@ -75,17 +77,28 @@ def normalize_build_options(build_mode: str = "auto", allow_install_scripts: boo
 
 def create_build_plan(root: Path, adapter: AdapterCandidate, options: BuildOptions | None = None) -> BuildPlan:
     options = options or BuildOptions()
-    source = "sandbox_yaml" if adapter.kind == "sandbox_yaml" else "dockerfile" if adapter.kind == "dockerfile" else "detector"
+    source = (
+        "sandbox_yaml"
+        if adapter.kind == "sandbox_yaml"
+        else "dockerfile"
+        if adapter.kind == "dockerfile"
+        else "llm_suggested"
+        if adapter.kind == "llm_plan"
+        else "detector"
+    )
     if options.build_mode == "sandbox_yaml_only" and source != "sandbox_yaml":
         return _unsupported_plan(root, adapter, options, "sandbox_yaml_only requires a project-provided sandbox.yaml")
 
     install, build = _commands_for(root, adapter, options)
+    base_image, image_reason = _resolve_base_image(adapter.image, adapter.language, adapter.framework, source)
+    install = _normalize_commands_for_image(install, base_image)
+    build = _normalize_commands_for_image(build, base_image)
     plan = BuildPlan(
         plan_id="",
         language=adapter.language,
         framework=adapter.framework,
         protocol=adapter.protocol,
-        base_image=adapter.image,
+        base_image=base_image,
         workdir="/workspace",
         install_commands=install,
         build_commands=build,
@@ -94,7 +107,7 @@ def create_build_plan(root: Path, adapter: AdapterCandidate, options: BuildOptio
         allow_install_scripts=options.allow_install_scripts,
         source=source,
         confidence=adapter.confidence,
-        reason=adapter.reason,
+        reason=f"{adapter.reason} {image_reason}".strip(),
     )
     if adapter.kind == "dockerfile":
         plan.base_image = "local-dockerfile"
@@ -115,32 +128,46 @@ def build_environment(root: Path, plan: BuildPlan, options: BuildOptions | None 
     if options.cache_policy == "use" and _image_exists(plan.cache_image):
         return BuildResult(status="cached", cache_hit=True, image=plan.cache_image, duration_seconds=time.time() - started)
 
-    dockerfile = _generated_dockerfile(plan)
+    dockerfile = _generated_dockerfile(root, plan)
     command = ["docker", "build", "--progress=plain"]
     if options.cache_policy == "rebuild":
         command.append("--no-cache")
     command.extend(["-t", plan.cache_image, "-f", "-", "."])
-    proc = subprocess.run(
-        command,
-        cwd=root,
-        input=dockerfile,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=900,
-    )
+    try:
+        proc = subprocess.run(
+            command,
+            cwd=root,
+            input=dockerfile,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=900,
+            env={**os.environ, "DOCKER_BUILDKIT": "1"},
+        )
+    except subprocess.TimeoutExpired as exc:
+        log = {"step": "docker_build", "command": command, "returncode": -1, "stdout": _tail(exc.stdout), "stderr": f"Timed out after {exc.timeout}s"}
+        failure_class, reason, fix = classify_build_failure(log["stderr"])
+        return BuildResult(status="failed", cache_hit=False, image=None, logs=[log], duration_seconds=time.time() - started, failure_stage="docker_build", failure_class=failure_class, human_reason=reason, suggested_fix=fix)
     log = {"step": "docker_build", "command": command, "returncode": proc.returncode, "stdout": proc.stdout[-12000:], "stderr": proc.stderr[-12000:]}
     if proc.returncode != 0:
         failure_class, reason, fix = classify_build_failure(f"{proc.stdout}\n{proc.stderr}")
         return BuildResult(status="failed", cache_hit=False, image=None, logs=[log], duration_seconds=time.time() - started, failure_stage="docker_build", failure_class=failure_class, human_reason=reason, suggested_fix=fix)
-    _prune_cache()
+    _prune_cache(keep_image=plan.cache_image)
     return BuildResult(status="built", cache_hit=False, image=plan.cache_image, logs=[log], duration_seconds=time.time() - started)
 
 
 def classify_build_failure(text: str) -> tuple[str, str, str]:
     lowered = text.lower()
-    if "could not resolve" in lowered or "temporary failure in name resolution" in lowered or "network is unreachable" in lowered or "timed out" in lowered:
+    if (
+        "could not resolve" in lowered
+        or "temporary failure in name resolution" in lowered
+        or "network is unreachable" in lowered
+        or "timed out" in lowered
+        or "failed to fetch oauth token" in lowered and ("dial tcp" in lowered or "connectex" in lowered)
+        or "connection refused" in lowered
+        or "connection attempt failed" in lowered
+    ):
         return "network_timeout", "Package installation or build command could not reach the network reliably.", "Retry with network available or provide a prebuilt Dockerfile/sandbox.yaml image."
     if "401" in lowered or "403" in lowered or "authentication" in lowered or "authorization" in lowered:
         return "auth_required", "A package registry, git dependency, or model setup step requires authentication.", "Provide a scoped build credential via future build secret support, or vendor/pin the dependency."
@@ -150,7 +177,13 @@ def classify_build_failure(text: str) -> tuple[str, str, str]:
         return "lockfile_conflict", "The lockfile does not match the manifest.", "Regenerate the lockfile or allow a non-frozen install in sandbox.yaml."
     if "not found" in lowered and "/opt/agent-venv" in lowered:
         return "build_script_failed", "The generated build plan referenced the Python virtualenv before it existed.", "Regenerate the BuildPlan with Python virtualenv initialization before dependency commands."
-    if "fatal error:" in lowered and (".h:" in lowered or "gcc" in lowered or "g++" in lowered) or "unable to find vcvarsall" in lowered:
+    if (
+        "the system library" in lowered and "was not found" in lowered
+        or "pkg-config exited with status code" in lowered
+        or "needs to be installed" in lowered
+        or "fatal error:" in lowered and (".h:" in lowered or "gcc" in lowered or "g++" in lowered)
+        or "unable to find vcvarsall" in lowered
+    ):
         return "system_package_missing", "A native dependency needs system packages or compilers not present in the base image.", "Add system_packages or use a custom Dockerfile image with the required OS packages."
     if "postinstall" in lowered or "prepare" in lowered or "build failed" in lowered or "subprocess-exited-with-error" in lowered:
         return "build_script_failed", "A package build or install script failed.", "Inspect build logs and add required system packages or override install/build commands in sandbox.yaml."
@@ -257,10 +290,15 @@ def _node_build_commands(root: Path) -> list[str]:
     return ["npm run build"]
 
 
-def _generated_dockerfile(plan: BuildPlan) -> str:
-    commands = "\n".join(f"RUN {command}" for command in [*plan.install_commands, *plan.build_commands])
+def _generated_dockerfile(root: Path, plan: BuildPlan) -> str:
+    if _can_layer_java_maven_project(root, plan):
+        return _generated_java_maven_dockerfile(root, plan)
+    if _can_layer_java_gradle_project(root, plan):
+        return _generated_java_gradle_dockerfile(root, plan)
+    commands = "\n".join(_run_instruction(command) for command in [*plan.install_commands, *plan.build_commands])
     return textwrap.dedent(
         f"""
+        # syntax=docker/dockerfile:1.7
         FROM {plan.base_image}
         WORKDIR /workspace
         COPY . /workspace
@@ -270,6 +308,254 @@ def _generated_dockerfile(plan: BuildPlan) -> str:
     ).strip() + "\n"
 
 
+def _generated_java_gradle_dockerfile(root: Path, plan: BuildPlan) -> str:
+    manifest_only, after_copy = _split_manifest_only_gradle_commands([*plan.install_commands, *plan.build_commands])
+    manifest_commands = "\n".join(_run_instruction(command) for command in manifest_only)
+    source_commands = "\n".join(_run_instruction(command) for command in after_copy)
+    manifest_copies = []
+    for name in ("build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "gradle.properties"):
+        if (root / name).exists():
+            manifest_copies.append(f"COPY {name} ./")
+    if (root / "gradle").exists():
+        manifest_copies.append("COPY gradle ./gradle")
+    if (root / "gradlew").exists():
+        manifest_copies.append("COPY gradlew ./")
+    if (root / "gradlew.bat").exists():
+        manifest_copies.append("COPY gradlew.bat ./")
+    copy_lines = "\n".join(manifest_copies)
+    return textwrap.dedent(
+        f"""
+        # syntax=docker/dockerfile:1.7
+        FROM {plan.base_image}
+        WORKDIR /workspace
+        {copy_lines}
+        ENV PYTHONUNBUFFERED=1
+        {manifest_commands}
+        COPY . /workspace
+        {source_commands}
+        """
+    ).strip() + "\n"
+
+
+def _generated_java_maven_dockerfile(root: Path, plan: BuildPlan) -> str:
+    manifest_only, after_copy = _split_manifest_only_java_commands([*plan.install_commands, *plan.build_commands])
+    manifest_commands = "\n".join(_run_instruction(command) for command in manifest_only)
+    source_commands = "\n".join(_run_instruction(command) for command in after_copy)
+    manifest_copies = ["COPY pom.xml ./"]
+    if (root / ".mvn").exists():
+        manifest_copies.append("COPY .mvn ./.mvn")
+    if (root / "mvnw").exists():
+        manifest_copies.append("COPY mvnw ./")
+    if (root / "mvnw.cmd").exists():
+        manifest_copies.append("COPY mvnw.cmd ./")
+    copy_lines = "\n".join(manifest_copies)
+    return textwrap.dedent(
+        f"""
+        # syntax=docker/dockerfile:1.7
+        FROM {plan.base_image}
+        WORKDIR /workspace
+        {copy_lines}
+        ENV PYTHONUNBUFFERED=1
+        {manifest_commands}
+        COPY . /workspace
+        {source_commands}
+        """
+    ).strip() + "\n"
+
+
+def _can_layer_java_maven_project(root: Path, plan: BuildPlan) -> bool:
+    if plan.language != "Java" or not (root / "pom.xml").exists():
+        return False
+    if (root / ".mvn").exists():
+        return True
+    return any(_is_maven_command(command) for command in [*plan.install_commands, *plan.build_commands])
+
+
+def _can_layer_java_gradle_project(root: Path, plan: BuildPlan) -> bool:
+    if plan.language != "Java" or not ((root / "build.gradle").exists() or (root / "build.gradle.kts").exists()):
+        return False
+    if (root / "gradle").exists() or (root / "gradlew").exists():
+        return True
+    return any(_is_gradle_command(command) for command in [*plan.install_commands, *plan.build_commands])
+
+
+def _split_manifest_only_java_commands(commands: list[str]) -> tuple[list[str], list[str]]:
+    manifest_only: list[str] = []
+    after_copy: list[str] = []
+    for command in commands:
+        if _is_manifest_only_maven_command(command):
+            manifest_only.append(command)
+        else:
+            after_copy.append(command)
+    return manifest_only, after_copy
+
+
+def _split_manifest_only_gradle_commands(commands: list[str]) -> tuple[list[str], list[str]]:
+    manifest_only: list[str] = []
+    after_copy: list[str] = []
+    for command in commands:
+        if _is_manifest_only_gradle_command(command):
+            manifest_only.append(command)
+        else:
+            after_copy.append(command)
+    return manifest_only, after_copy
+
+
+def _run_instruction(command: str) -> str:
+    return f"RUN {command}"
+
+
+def _is_maven_command(command: str) -> bool:
+    return re.search(r"(^|[;&|]\s*|\bcd\s+[^;&|]+\s+&&\s*)(?:\./mvnw|mvn)\b", command) is not None
+
+
+def _is_gradle_command(command: str) -> bool:
+    return re.search(r"(^|[;&|]\s*|\bcd\s+[^;&|]+\s+&&\s*)(?:\./gradlew|gradle)\b", command) is not None
+
+
+def _is_manifest_only_maven_command(command: str) -> bool:
+    if " cd " in f" {command} " or command.strip().startswith("cd "):
+        return False
+    lowered = command.lower()
+    if not _is_maven_command(command):
+        return False
+    manifest_goals = (
+        "dependency:go-offline",
+        "dependency:resolve",
+        "dependency:resolve-plugins",
+        "org.codehaus.mojo:exec-maven-plugin",
+        ":help",
+    )
+    return any(goal in lowered for goal in manifest_goals)
+
+
+def _is_manifest_only_gradle_command(command: str) -> bool:
+    if " cd " in f" {command} " or command.strip().startswith("cd "):
+        return False
+    lowered = command.lower()
+    if not _is_gradle_command(command):
+        return False
+    return re.search(r"\bdependencies\b", lowered) is not None
+
+
+def _resolve_base_image(image: str, language: str = "", framework: str | None = None, source: str = "detector") -> tuple[str, str]:
+    if source == "sandbox_yaml":
+        if image.startswith("aegisagent-"):
+            return _resolve_aegisagent_image(image)
+        return image, "Using image declared by sandbox.yaml."
+    if source == "dockerfile":
+        return image, ""
+    if image.startswith("aegisagent-"):
+        return _resolve_aegisagent_image(image)
+
+    language_key = _language_key(language, framework)
+    local = _first_existing(image_reserve.LOCAL_RESERVE_IMAGES.get(language_key, []))
+    if local:
+        return local, f"Using local reserve image {local} for {language_key}; requested image was {image}."
+    if _image_exists(image):
+        return image, "Using requested image because it already exists locally."
+    fallback = next(iter(image_reserve.PUBLIC_FALLBACK_IMAGES.get(language_key, [])), None)
+    if fallback:
+        return fallback, f"No local reserve image was available for {language_key}; using public fallback {fallback} instead of requested image {image}."
+    return image, "No language-specific reserve image was available; using requested image."
+
+
+def _resolve_aegisagent_image(image: str) -> tuple[str, str]:
+    if _image_exists(image):
+        return image, "Using local enhanced AegisAgent image."
+    fallback = _official_fallback(image)
+    if fallback:
+        return fallback, f"Enhanced image {image} is not built locally; fell back to official image {fallback}."
+    return image, "Enhanced image was requested."
+
+
+def _language_key(language: str, framework: str | None = None) -> str:
+    lowered = f"{language} {framework or ''}".lower()
+    if "python" in lowered:
+        return "python"
+    if "node" in lowered or "javascript" in lowered or "typescript" in lowered:
+        return "node"
+    if "go" in lowered or "golang" in lowered:
+        return "go"
+    if "rust" in lowered:
+        return "rust"
+    if "java" in lowered:
+        return "java"
+    if "shell" in lowered or "bash" in lowered:
+        return "shell"
+    return "custom"
+
+
+def _first_existing(images: list[str]) -> str | None:
+    for image in images:
+        if _image_exists(image):
+            return image
+    return None
+
+
+def _normalize_commands_for_image(commands: list[str], base_image: str) -> list[str]:
+    normalized: list[str] = []
+    for command in commands:
+        rewritten = _rewrite_apt_install_to_apk(command) if _is_alpine_like_image(base_image) else _rewrite_apk_install_to_apt(command)
+        if rewritten:
+            normalized.append(rewritten)
+    return normalized
+
+
+def _is_alpine_like_image(image: str) -> bool:
+    return "alpine" in image or image.startswith("bash:")
+
+
+def _rewrite_apt_install_to_apk(command: str) -> str | None:
+    cleaned = " ".join(command.replace("\\", " ").split())
+    if cleaned in {"apt-get update", "apt update"}:
+        return None
+    match = re.search(r"\bapt(?:-get)?\s+install\b(?P<args>.*)", cleaned)
+    if not match:
+        return command
+    args = [
+        item
+        for item in match.group("args").split()
+        if item
+        and not item.startswith("-")
+        and item not in {"sudo", "&&", "apt-get", "apt", "update", "install"}
+    ]
+    if "ca-certificates" not in args:
+        args.append("ca-certificates")
+    return f"apk add --no-cache {' '.join(args)}"
+
+
+def _rewrite_apk_install_to_apt(command: str) -> str | None:
+    cleaned = " ".join(command.replace("\\", " ").split())
+    match = re.search(r"\bapk\s+add\b(?P<args>.*)", cleaned)
+    if not match:
+        return command
+    args = [item for item in match.group("args").split() if item and not item.startswith("-") and item not in {"apk", "add"}]
+    if not args:
+        return None
+    return f"apt-get update && apt-get install -y --no-install-recommends {' '.join(args)}"
+
+
+def _official_fallback(image: str) -> str | None:
+    if image.startswith("aegisagent-python:"):
+        return _public_fallback("python")
+    if image.startswith("aegisagent-node:"):
+        return _public_fallback("node")
+    if image.startswith("aegisagent-go:"):
+        return _public_fallback("go")
+    if image.startswith("aegisagent-rust:"):
+        return _public_fallback("rust")
+    if image.startswith("aegisagent-java:"):
+        return _public_fallback("java")
+    if image.startswith("aegisagent-universal:"):
+        return _public_fallback("custom")
+    return None
+
+
+def _public_fallback(language_key: str) -> str | None:
+    return next(iter(image_reserve.PUBLIC_FALLBACK_IMAGES.get(language_key, [])), None)
+
+
 def _build_project_dockerfile(root: Path, plan: BuildPlan, options: BuildOptions, started: float) -> BuildResult:
     if options.cache_policy == "use" and _image_exists(plan.cache_image):
         return BuildResult(status="cached", cache_hit=True, image=plan.cache_image, duration_seconds=time.time() - started)
@@ -277,12 +563,17 @@ def _build_project_dockerfile(root: Path, plan: BuildPlan, options: BuildOptions
     if options.cache_policy == "rebuild":
         command.append("--no-cache")
     command.extend(["-t", plan.cache_image, "."])
-    proc = subprocess.run(command, cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=900)
+    try:
+        proc = subprocess.run(command, cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=900)
+    except subprocess.TimeoutExpired as exc:
+        log = {"step": "docker_build", "command": command, "returncode": -1, "stdout": _tail(exc.stdout), "stderr": f"Timed out after {exc.timeout}s"}
+        failure_class, reason, fix = classify_build_failure(log["stderr"])
+        return BuildResult(status="failed", logs=[log], duration_seconds=time.time() - started, failure_stage="docker_build", failure_class=failure_class, human_reason=reason, suggested_fix=fix)
     log = {"step": "docker_build", "command": command, "returncode": proc.returncode, "stdout": proc.stdout[-12000:], "stderr": proc.stderr[-12000:]}
     if proc.returncode != 0:
         failure_class, reason, fix = classify_build_failure(f"{proc.stdout}\n{proc.stderr}")
         return BuildResult(status="failed", logs=[log], duration_seconds=time.time() - started, failure_stage="docker_build", failure_class=failure_class, human_reason=reason, suggested_fix=fix)
-    _prune_cache()
+    _prune_cache(keep_image=plan.cache_image)
     return BuildResult(status="built", image=plan.cache_image, logs=[log], duration_seconds=time.time() - started)
 
 
@@ -298,12 +589,8 @@ def _cache_key(root: Path, plan: BuildPlan) -> str:
     payload = {
         "version": SANDBOX_VERSION,
         "base_image": plan.base_image,
-        "language": plan.language,
-        "framework": plan.framework,
-        "protocol": plan.protocol,
         "install": plan.install_commands,
         "build": plan.build_commands,
-        "start": plan.start_command,
         "manifest_hashes": _manifest_hashes(root),
     }
     hasher.update(json.dumps(payload, sort_keys=True).encode("utf-8"))
@@ -346,12 +633,14 @@ def _image_exists(image: str) -> bool:
     return proc.returncode == 0
 
 
-def _prune_cache() -> None:
+def _prune_cache(keep_image: str | None = None) -> None:
     proc = subprocess.run(["docker", "images", "--format", "{{.Repository}}:{{.Tag}} {{.CreatedAt}}"], capture_output=True, text=True, timeout=30)
     if proc.returncode != 0:
         return
     images = [line.split()[0] for line in proc.stdout.splitlines() if line.startswith(f"{CACHE_PREFIX}:")]
     for image in images[CACHE_KEEP:]:
+        if image == keep_image:
+            continue
         subprocess.run(["docker", "rmi", image], capture_output=True, text=True, timeout=30)
 
 
@@ -401,3 +690,11 @@ def _read_text(path: Path) -> str:
         return path.read_text(encoding="utf-8", errors="replace")[:200000]
     except OSError:
         return ""
+
+
+def _tail(value: Any, limit: int = 12000) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        value = value.decode("utf-8", errors="replace")
+    return str(value)[-limit:]

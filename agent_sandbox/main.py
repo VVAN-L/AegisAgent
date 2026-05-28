@@ -14,6 +14,7 @@ from pydantic import ValidationError
 from .attack import default_attack_plan, validate_attack_plan
 from .ingest import IngestError, safe_extract_zip
 from .llm import audit_with_llms, plan_attacks_with_llm, plan_builds_with_llm
+from .plan_discovery import sort_candidate_dicts
 from .reporting import build_report, merge_findings, report_to_json
 from .sandbox import run_dynamic_sandbox
 from .schemas import LLMProvider, RunSummary
@@ -27,7 +28,7 @@ STORE = Store(DATA_DIR / "runs.sqlite3")
 
 load_dotenv(BASE_DIR / ".env")
 
-app = FastAPI(title="AegisAgent", version="3.0.0")
+app = FastAPI(title="AegisAgent", version="4.0.0")
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -49,7 +50,7 @@ async def create_run(
     file: UploadFile = File(...),
     providers: str | None = Form(default=None),
     runtime_env: str | None = Form(default=None),
-    runtime_network: str = Form(default="none"),
+    runtime_network: str | None = Form(default=None),
     build_mode: str = Form(default="auto"),
     allow_install_scripts: bool = Form(default=True),
     cache_policy: str = Form(default="use"),
@@ -65,7 +66,7 @@ async def create_run(
             dst.write(chunk)
     provider_models = _load_providers(providers)
     runtime_env_values = _load_runtime_env(runtime_env)
-    runtime_network_policy = _load_runtime_network(runtime_network)
+    runtime_network_policy = _load_runtime_network(runtime_network, runtime_env_values)
     build_mode_policy = _load_build_mode(build_mode)
     cache_policy_value = _load_cache_policy(cache_policy)
     STORE.create_run(run_id, file.filename, workspace)
@@ -140,7 +141,7 @@ async def process_run(
             STORE.add_event(run_id, "llm_audit", "info", "LLM audit completed", {"ok": ok_count, "failed": len(audits) - ok_count, "findings": len(llm_findings)})
             llm_plan_candidates, llm_plan_attempts = await plan_builds_with_llm(evidence_bundle, providers)
             if llm_plan_candidates:
-                profile.adapter_matches = [*llm_plan_candidates, *profile.adapter_matches]
+                profile.adapter_matches = sort_candidate_dicts([*llm_plan_candidates, *profile.adapter_matches])
                 profile.run_candidates = profile.adapter_matches
                 profile.selected_adapter = profile.adapter_matches[0]
                 STORE.update_run(run_id, profile_json=profile.model_dump_json())
@@ -282,22 +283,48 @@ def _load_runtime_env(raw: str | None) -> dict[str, str]:
         "OPENAI_API_KEY",
         "OPENAI_API_BASE_URL",
         "OPENAI_BASE_URL",
+        "OPENAI_MODEL_NAME",
         "MODEL_NAME",
         "ANTHROPIC_API_KEY",
         "DEEPSEEK_API_KEY",
+        "DEEPSEEK_BASE_URL",
+        "DEEPSEEK_MODEL",
+        "SILICONFLOW_API_KEY",
+        "SILICONFLOW_BASE_URL",
+        "SILICONFLOW_MODEL",
+        "LLM_API_KEY",
+        "LLM_BASE_URL",
+        "LLM_MODEL",
         "GITHUB_TOKEN",
     ]
     return {key: os.getenv(f"SANDBOX_RUNTIME_{key}") for key in keys if os.getenv(f"SANDBOX_RUNTIME_{key}")}
 
 
-def _load_runtime_network(raw: str | None) -> str:
+def _load_runtime_network(raw: str | None, runtime_env: dict[str, str] | None = None) -> str:
     import os
 
-    value = raw or os.getenv("SANDBOX_RUNTIME_NETWORK", "none")
+    value = raw or os.getenv("SANDBOX_RUNTIME_NETWORK", "auto")
     value = value.strip().lower()
+    if value == "auto":
+        return "bridge" if _runtime_env_needs_external_network(runtime_env or {}) else "none"
     if value in {"none", "bridge"}:
         return value
-    raise HTTPException(status_code=400, detail="runtime_network must be 'none' or 'bridge'")
+    raise HTTPException(status_code=400, detail="runtime_network must be 'auto', 'none', or 'bridge'")
+
+
+def _runtime_env_needs_external_network(runtime_env: dict[str, str]) -> bool:
+    keys = {
+        "OPENAI_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "SILICONFLOW_API_KEY",
+        "LLM_API_KEY",
+        "OPENAI_BASE_URL",
+        "OPENAI_API_BASE_URL",
+        "DEEPSEEK_BASE_URL",
+        "SILICONFLOW_BASE_URL",
+        "LLM_BASE_URL",
+    }
+    return any(runtime_env.get(key) for key in keys)
 
 
 def _load_build_mode(raw: str | None) -> str:

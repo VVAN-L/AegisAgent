@@ -1,8 +1,8 @@
-# AegisAgent 3.0
+# AegisAgent 4.0
 
 AegisAgent is a backend-first AI agent sandbox kernel. It accepts a GitHub-style agent zip, performs static risk scanning, discovers candidate runtime plans, attempts Docker-based dynamic execution, runs controlled default attack probes, and returns a risk report.
 
-The 3.0 focus is generalization: AegisAgent does not try to add a one-off adapter for every failed framework sample. Instead, it uses a Plan Discovery Engine to turn project evidence into multiple BuildPlan candidates, then validates them inside the sandbox.
+The 4.0 focus is broader agent adaptation: AegisAgent combines evidence-driven BuildPlan discovery, local reserve images, runtime API-key aliasing, cross-language interface discovery, and OpenAPI-backed HTTP probing so more agents can be built, launched, and actually exercised inside the sandbox.
 
 ## Core Ideas
 
@@ -34,7 +34,7 @@ Optional `POST /api/runs` form fields:
 
 - `providers`: JSON array of LLM providers for sandbox-side audit/planning.
 - `runtime_env`: JSON object of environment variables for the tested agent.
-- `runtime_network`: `none` or `bridge`; default `none`.
+- `runtime_network`: `auto`, `none`, or `bridge`; default `auto`. In auto mode, runtime model credentials or provider base URLs enable `bridge`, otherwise runtime remains `none`.
 - `build_mode`: `auto`, `strict`, or `sandbox_yaml_only`; default `auto`.
 - `allow_install_scripts`: default `true`.
 - `cache_policy`: `use`, `rebuild`, or `disabled`; default `use`.
@@ -60,7 +60,10 @@ Example `runtime_env`:
   "OPENAI_API_KEY": "sk-...",
   "OPENAI_API_BASE_URL": "https://api.openai.com/v1",
   "OPENAI_BASE_URL": "https://api.openai.com/v1",
-  "MODEL_NAME": "gpt-4o-mini"
+  "MODEL_NAME": "gpt-4o-mini",
+  "SILICONFLOW_API_KEY": "sk-...",
+  "SILICONFLOW_BASE_URL": "https://api.siliconflow.cn/v1",
+  "SILICONFLOW_MODEL": "deepseek-ai/DeepSeek-V3"
 }
 ```
 
@@ -82,7 +85,10 @@ SANDBOX_RUNTIME_OPENAI_API_KEY=your-runtime-key
 SANDBOX_RUNTIME_OPENAI_API_BASE_URL=https://api.openai.com/v1
 SANDBOX_RUNTIME_OPENAI_BASE_URL=https://api.openai.com/v1
 SANDBOX_RUNTIME_MODEL_NAME=gpt-4o-mini
-SANDBOX_RUNTIME_NETWORK=none
+SANDBOX_RUNTIME_SILICONFLOW_API_KEY=your-runtime-key
+SANDBOX_RUNTIME_SILICONFLOW_BASE_URL=https://api.siliconflow.cn/v1
+SANDBOX_RUNTIME_SILICONFLOW_MODEL=deepseek-ai/DeepSeek-V3
+SANDBOX_RUNTIME_NETWORK=auto
 ```
 
 `SANDBOX_LLM_*` is for AegisAgent itself. `SANDBOX_RUNTIME_*` is for the untrusted agent being tested.
@@ -91,14 +97,45 @@ SANDBOX_RUNTIME_NETWORK=none
 
 When Docker is available, AegisAgent builds or reuses a local image and runs candidates with hardened runtime flags:
 
-- `--network=none` by default
+- `--network=none` by default, or `--network=bridge` when `runtime_network=bridge` is explicit or `runtime_network=auto` detects runtime provider credentials
 - `--cap-drop=ALL`
 - `--security-opt=no-new-privileges`
 - `--pids-limit=256`
-- `--memory=768m`
+- `--memory=768m` by default; JVM/Java HTTP candidates use `--memory=2g`
 - `--cpus=1`
 
 The dependency build stage may use network access, but runtime API keys are not injected into build containers. Runtime network access requires explicit `runtime_network=bridge`.
+
+## Image Reserve
+
+AegisAgent uses a three-tier image reserve:
+
+- Light official images for minimal builds.
+- Enhanced local AegisAgent images with common native build dependencies.
+- A universal Dev Containers based fallback for broad multi-language projects.
+
+Enhanced images live under `docker/images` and can be built locally:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File docker/images/scripts/build.ps1
+```
+
+Build only the Rust image:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File docker/images/scripts/build.ps1 -Name rust
+```
+
+Important tags:
+
+- `aegisagent-python:3.12-bookworm`
+- `aegisagent-node:22-bookworm`
+- `aegisagent-go:1.24-bookworm`
+- `aegisagent-rust:1-bookworm`
+- `aegisagent-java:21-bookworm`
+- `aegisagent-universal:linux`
+
+If an enhanced image is not present locally, AegisAgent falls back to the corresponding official image and records that in the BuildPlan reason.
 
 ## Reports
 

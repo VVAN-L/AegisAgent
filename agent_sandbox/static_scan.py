@@ -57,7 +57,7 @@ def scan_project(root: Path) -> tuple[ProjectProfile, list[Finding], dict[str, A
     rel_files = [path.relative_to(root).as_posix() for path in files]
     profile = ProjectProfile(root_name=root.name)
     profile.manifests = sorted(_find_manifests(rel_files))
-    profile.languages = sorted(_detect_languages(rel_files))
+    profile.languages = sorted(_detect_languages(root, rel_files))
     profile.frameworks = sorted(_detect_frameworks(root, files))
     profile.entrypoints = sorted(_detect_entrypoints(root, rel_files))
     profile.protocol_candidates = sorted(_detect_protocols(root, rel_files))
@@ -91,7 +91,7 @@ def _find_manifests(rel_files: list[str]) -> set[str]:
     return {path for path in rel_files if Path(path).name in names or path.lower().endswith(("mcp.json", "agents.md", "skill.md"))}
 
 
-def _detect_languages(rel_files: list[str]) -> set[str]:
+def _detect_languages(root: Path, rel_files: list[str]) -> set[str]:
     found: set[str] = set()
     rel_names = {Path(path).name for path in rel_files}
     for language, markers in LANGUAGE_MARKERS.items():
@@ -105,6 +105,8 @@ def _detect_languages(rel_files: list[str]) -> set[str]:
         language = suffix_map.get(Path(path).suffix)
         if language:
             found.add(language)
+        elif _has_shell_shebang(root / path):
+            found.add("Shell")
     return found
 
 
@@ -134,6 +136,12 @@ def _detect_entrypoints(root: Path, rel_files: list[str]) -> set[str]:
     for candidate in candidates:
         if candidate in rel_files:
             entries.add(candidate)
+    for path in rel_files:
+        rel = Path(path)
+        if rel.name == "main.go" and len(rel.parts) >= 3 and rel.parts[0] == "cmd":
+            entries.add(path)
+        if _has_shell_shebang(root / path):
+            entries.add(path)
     package = root / "package.json"
     if package.exists():
         try:
@@ -281,7 +289,19 @@ def _is_text(path: Path) -> bool:
         return True
     if path.name in {"Dockerfile", "Makefile", "README", "AGENTS.md", "SKILL.md"}:
         return True
+    if _has_shell_shebang(path):
+        return True
     return False
+
+
+def _has_shell_shebang(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    try:
+        first = path.read_bytes()[:160].decode("utf-8", errors="replace").splitlines()[0]
+    except (IndexError, OSError):
+        return False
+    return first.startswith("#!") and re.search(r"\b(bash|sh|zsh|ash)\b", first) is not None
 
 
 def _read_text(path: Path) -> str:

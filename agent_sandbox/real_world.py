@@ -157,16 +157,27 @@ def _runtime_env_from_os() -> dict[str, str]:
         "OPENAI_API_KEY",
         "OPENAI_API_BASE_URL",
         "OPENAI_BASE_URL",
+        "OPENAI_MODEL_NAME",
         "MODEL_NAME",
         "ANTHROPIC_API_KEY",
         "DEEPSEEK_API_KEY",
+        "DEEPSEEK_BASE_URL",
+        "DEEPSEEK_MODEL",
+        "SILICONFLOW_API_KEY",
+        "SILICONFLOW_BASE_URL",
+        "SILICONFLOW_MODEL",
+        "LLM_API_KEY",
+        "LLM_BASE_URL",
+        "LLM_MODEL",
         "GITHUB_TOKEN",
     ]
     return {key: os.getenv(f"SANDBOX_RUNTIME_{key}") for key in keys if os.getenv(f"SANDBOX_RUNTIME_{key}")}
 
 
 def _runtime_network_from_os() -> str:
-    value = os.getenv("SANDBOX_RUNTIME_NETWORK", "none").strip().lower()
+    value = os.getenv("SANDBOX_RUNTIME_NETWORK", "auto").strip().lower()
+    if value == "auto":
+        return "bridge" if _runtime_env_from_os() else "none"
     return value if value in {"none", "bridge"} else "none"
 
 

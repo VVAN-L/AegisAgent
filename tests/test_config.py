@@ -32,8 +32,15 @@ def test_env_provider_is_loaded_when_request_missing(monkeypatch) -> None:
 def test_runtime_network_policy_defaults_to_none(monkeypatch) -> None:
     monkeypatch.delenv("SANDBOX_RUNTIME_NETWORK", raising=False)
 
-    assert _load_runtime_network(None) == "none"
+    assert _load_runtime_network(None, {}) == "none"
     assert _load_runtime_network("bridge") == "bridge"
+
+
+def test_runtime_network_auto_enables_bridge_for_runtime_provider_config(monkeypatch) -> None:
+    monkeypatch.delenv("SANDBOX_RUNTIME_NETWORK", raising=False)
+
+    assert _load_runtime_network(None, {"OPENAI_API_KEY": "runtime-key", "OPENAI_BASE_URL": "https://example.test/v1"}) == "bridge"
+    assert _load_runtime_network("none", {"OPENAI_API_KEY": "runtime-key"}) == "none"
 
 
 def test_runtime_network_policy_rejects_unknown() -> None:

@@ -7,7 +7,7 @@ from typing import Any
 import httpx
 
 from .constants import SEVERITY_ORDER
-from .plan_discovery import llm_plan_to_candidate
+from .plan_discovery import expand_candidate_variants, llm_plan_to_candidate
 from .schemas import AttackPlan, AttackStep, Finding, LLMProvider
 
 
@@ -155,7 +155,7 @@ async def plan_builds_with_llm(evidence_bundle: dict[str, Any], providers: list[
     for item in result.get("plans", []) if isinstance(result, dict) else []:
         candidate = llm_plan_to_candidate(item)
         if candidate:
-            candidates.append(candidate.to_dict())
+            candidates.extend(variant.to_dict() for variant in expand_candidate_variants(candidate))
     return candidates[:6], attempts
 
 

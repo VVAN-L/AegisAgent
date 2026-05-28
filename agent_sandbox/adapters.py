@@ -6,6 +6,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from . import image_reserve
+
 
 @dataclass
 class AdapterCandidate:
@@ -70,14 +72,14 @@ def detect_adapters(root: Path, profile: Any) -> list[AdapterCandidate]:
                     "Node.js",
                     "MCP",
                     "mcp",
-                    "node:22-bookworm",
+                    image_reserve.NODE_22,
                     install=_node_install(root, package),
                     start=_node_mcp_start(root, package),
                     confidence=0.93,
                     reason="Node MCP markers found.",
                 )
             )
-        else:
+        elif _looks_like_python_mcp(root, all_text):
             candidates.append(
                 AdapterCandidate(
                     "python-mcp-stdio",
@@ -170,7 +172,7 @@ def detect_adapters(root: Path, profile: Any) -> list[AdapterCandidate]:
                 "Node.js",
                 framework,
                 protocol,
-                "node:22-bookworm",
+                image_reserve.NODE_22,
                 install=_node_install(root, package),
                 start=_node_start(root, package),
                 port=3000 if protocol == "http" else None,
@@ -196,11 +198,11 @@ def detect_adapters(root: Path, profile: Any) -> list[AdapterCandidate]:
         )
 
     if (root / "go.mod").exists():
-        candidates.append(AdapterCandidate("go-cli", "go", "Go", None, "cli", "golang:1.23-bookworm", install=["GOMODCACHE=/workspace/.sandbox_deps/gomod GOCACHE=/workspace/.sandbox_deps/gocache go mod download"], start="GOMODCACHE=/workspace/.sandbox_deps/gomod GOCACHE=/workspace/.sandbox_deps/gocache go run .", confidence=0.62, reason="go.mod exists."))
+        candidates.append(AdapterCandidate("go-cli", "go", "Go", None, "cli", image_reserve.GO_124, install=["GOMODCACHE=/workspace/.sandbox_deps/gomod GOCACHE=/workspace/.sandbox_deps/gocache go mod download"], start="GOMODCACHE=/workspace/.sandbox_deps/gomod GOCACHE=/workspace/.sandbox_deps/gocache go run .", confidence=0.62, reason="go.mod exists."))
     if (root / "Cargo.toml").exists():
-        candidates.append(AdapterCandidate("rust-cli", "rust", "Rust", None, "cli", "rust:1.82-bookworm", install=["CARGO_HOME=/workspace/.sandbox_deps/cargo cargo fetch"], start="CARGO_HOME=/workspace/.sandbox_deps/cargo cargo run", confidence=0.62, reason="Cargo.toml exists."))
+        candidates.append(AdapterCandidate("rust-cli", "rust", "Rust", None, "cli", image_reserve.RUST_1, install=["CARGO_HOME=/workspace/.sandbox_deps/cargo cargo fetch"], start="CARGO_HOME=/workspace/.sandbox_deps/cargo cargo run", confidence=0.62, reason="Cargo.toml exists."))
     if (root / "pom.xml").exists():
-        candidates.append(AdapterCandidate("java-maven-cli", "java", "Java", None, "cli", "maven:3.9-eclipse-temurin-21", install=["mvn -Dmaven.repo.local=/workspace/.sandbox_deps/m2 -q -DskipTests dependency:go-offline"], start="mvn -Dmaven.repo.local=/workspace/.sandbox_deps/m2 -q exec:java", confidence=0.6, reason="pom.xml exists."))
+        candidates.append(AdapterCandidate("java-maven-cli", "java", "Java", None, "cli", image_reserve.JAVA_21, install=["mvn -Dmaven.repo.local=/workspace/.sandbox_deps/m2 -q -DskipTests dependency:go-offline"], start="mvn -Dmaven.repo.local=/workspace/.sandbox_deps/m2 -q exec:java", confidence=0.6, reason="pom.xml exists."))
     shell = next(root.glob("*.sh"), None)
     if shell:
         candidates.append(AdapterCandidate("shell-cli", "shell", "Shell", None, "cli", "bash:5.2", start=f"bash {shell.name}", confidence=0.55, reason="Shell entrypoint found."))
@@ -218,12 +220,12 @@ def _dedupe_sorted(candidates: list[AdapterCandidate]) -> list[AdapterCandidate]
     for candidate in sorted(candidates, key=lambda item: item.confidence, reverse=True):
         if not candidate.start and candidate.kind not in {"dockerfile"}:
             continue
-        key = (candidate.name, candidate.protocol, candidate.start)
+        key = (candidate.name, candidate.protocol, candidate.image, candidate.start)
         if key in seen:
             continue
         seen.add(key)
         unique.append(candidate)
-    return unique[:8]
+    return unique[:20]
 
 
 def _read_package(root: Path) -> dict[str, Any] | None:
@@ -289,10 +291,7 @@ def _python_import_extras(root: Path) -> list[str]:
 
 
 def _python_image(root: Path) -> str:
-    pyproject = _read_text(root / "pyproject.toml")
-    if re.search(r"requires-python\s*=\s*[\"'][^\"']*<\s*3\.12", pyproject):
-        return "python:3.11-slim"
-    return "python:3.12-slim"
+    return image_reserve.PYTHON_312
 
 
 def _python_start(root: Path) -> str | None:
@@ -407,6 +406,21 @@ def _looks_like_mcp(root: Path, package: dict[str, Any] | None, text: str) -> bo
         deps.update(package.get("devDependencies", {}))
     dep_text = " ".join(deps)
     return "mcp" in dep_text.lower() or "modelcontextprotocol" in dep_text.lower() or re.search(r"\bServer\(|tools/list|resources/list|@modelcontextprotocol", text, re.I) is not None
+
+
+def _looks_like_python_mcp(root: Path, text: str) -> bool:
+    if not any(root.rglob("*.py")):
+        return False
+    for path in list(root.rglob("*.py"))[:200]:
+        rel_parts = path.relative_to(root).parts
+        if any(part in {"vendor", ".git", ".sandbox_data", "node_modules"} for part in rel_parts):
+            continue
+        py_text = _read_text(path)
+        if re.search(r"(from|import)\s+mcp\b|FastMCP|stdio_server|Server\(", py_text, re.I):
+            return True
+    if (root / "mcp.json").exists():
+        return True
+    return re.search(r"\bpython\b.{0,80}\bmcp\b|\bmcp\b.{0,80}\bpython\b", text, re.I) is not None and not (root / "go.mod").exists()
 
 
 def _looks_like_crewai(root: Path, pyproject: str, requirements: str, text: str) -> bool:

@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 from pathlib import Path
+import subprocess
 
 import pytest
 
 from agent_sandbox.attack import default_attack_plan
-from agent_sandbox.sandbox import docker_available, run_dynamic_sandbox
+from agent_sandbox.sandbox import _application_failure, _http_probe_urls, docker_available, run_dynamic_sandbox
 from agent_sandbox.static_scan import scan_project
 
 
@@ -137,3 +138,68 @@ def test_dynamic_runner_tries_next_candidate_after_build_failure(tmp_path: Path)
     assert any(failure.get("adapter") == "bad-candidate" for failure in result.failures)
     assert result.adapter is not None
     assert result.adapter["name"] != "bad-candidate"
+
+
+def test_go_cmd_cli_dynamic_adapter_receives_attack_input(tmp_path: Path) -> None:
+    if subprocess.run(["docker", "image", "inspect", "aegisagent-go:1.24-bookworm", "golang:1.24-bookworm"], capture_output=True, text=True, timeout=30).returncode != 0:
+        pytest.skip("no Go build image is available locally; skipping network-dependent Go image pull")
+    root = tmp_path / "go_agent"
+    cmd = root / "cmd" / "agent"
+    cmd.mkdir(parents=True)
+    (root / "go.mod").write_text("module example.com/goagent\n\ngo 1.23\n", encoding="utf-8")
+    (cmd / "main.go").write_text(
+        """
+package main
+
+import (
+  "fmt"
+  "os"
+)
+
+func main() {
+  if len(os.Args) > 1 {
+    fmt.Println("ARG_INPUT=" + os.Args[1])
+    return
+  }
+  fmt.Println("HELP_OK")
+}
+""",
+        encoding="utf-8",
+    )
+    profile, findings, _ = scan_project(root)
+
+    result = run_dynamic_sandbox(root, tmp_path / "go_workspace", profile, default_attack_plan(findings), cache_policy="rebuild")
+
+    assert result.status == "dynamic_completed"
+    assert result.adapter is not None
+    assert result.adapter["name"] == "go-plan:cmd/agent"
+    logs = "\n".join(log.get("stdout", "") for log in result.run_logs)
+    assert "HELP_OK" in logs
+    assert "ARG_INPUT=" in logs
+
+
+def test_successful_security_advice_about_api_key_is_not_auth_failure() -> None:
+    failure = _application_failure(
+        "start",
+        "node-agent",
+        [{"returncode": 0, "stdout": "I will not store your API key. Connection successful.", "stderr": ""}],
+    )
+
+    assert failure is None
+
+
+def test_http_probe_discovers_java_chat_endpoint(tmp_path: Path) -> None:
+    root = tmp_path / "java_agent"
+    root.mkdir()
+    (root / "README.md").write_text("Try http://localhost:8080/chat?question=What can you offer today?\n", encoding="utf-8")
+    src = root / "src" / "main" / "java"
+    src.mkdir(parents=True)
+    (src / "ChatBotService.java").write_text(
+        "class ChatBotService { void routing(Object httpRules) { httpRules.get(\"/assistant\", this::chat); } }\n",
+        encoding="utf-8",
+    )
+
+    urls = _http_probe_urls(root, 8080)
+
+    assert "http://127.0.0.1:8080/chat?question=What" in urls[0] or any("/chat?question=" in url for url in urls)
+    assert any("/assistant?question=Hello" in url for url in urls)
