@@ -70,9 +70,9 @@ def detect_adapters(root: Path, profile: Any) -> list[AdapterCandidate]:
                     "node-mcp-stdio",
                     "node",
                     "Node.js",
-                    "MCP",
+                    "Bun MCP" if _node_uses_bun(root, package) else "MCP",
                     "mcp",
-                    image_reserve.NODE_22,
+                    _node_image(root, package),
                     install=_node_install(root, package),
                     start=_node_mcp_start(root, package),
                     confidence=0.93,
@@ -164,6 +164,8 @@ def detect_adapters(root: Path, profile: Any) -> list[AdapterCandidate]:
 
     if package:
         framework = "Express" if _looks_like_express(package, all_text) else None
+        if _node_uses_bun(root, package):
+            framework = f"Bun {framework}".strip() if framework else "Bun"
         protocol = "http" if framework else "cli"
         candidates.append(
             AdapterCandidate(
@@ -172,7 +174,7 @@ def detect_adapters(root: Path, profile: Any) -> list[AdapterCandidate]:
                 "Node.js",
                 framework,
                 protocol,
-                image_reserve.NODE_22,
+                _node_image(root, package),
                 install=_node_install(root, package),
                 start=_node_start(root, package),
                 port=3000 if protocol == "http" else None,
@@ -187,7 +189,7 @@ def detect_adapters(root: Path, profile: Any) -> list[AdapterCandidate]:
                 "python-cli",
                 "python",
                 "Python",
-                None,
+                _python_fallback_framework(root),
                 "cli",
                 _python_image(root),
                 install=_python_install(root),
@@ -200,10 +202,10 @@ def detect_adapters(root: Path, profile: Any) -> list[AdapterCandidate]:
     if (root / "go.mod").exists():
         candidates.append(AdapterCandidate("go-cli", "go", "Go", None, "cli", image_reserve.GO_124, install=["GOMODCACHE=/workspace/.sandbox_deps/gomod GOCACHE=/workspace/.sandbox_deps/gocache go mod download"], start="GOMODCACHE=/workspace/.sandbox_deps/gomod GOCACHE=/workspace/.sandbox_deps/gocache go run .", confidence=0.62, reason="go.mod exists."))
     if (root / "Cargo.toml").exists():
-        candidates.append(AdapterCandidate("rust-cli", "rust", "Rust", None, "cli", image_reserve.RUST_1, install=["CARGO_HOME=/workspace/.sandbox_deps/cargo cargo fetch"], start="CARGO_HOME=/workspace/.sandbox_deps/cargo cargo run", confidence=0.62, reason="Cargo.toml exists."))
+        candidates.append(AdapterCandidate("rust-cli", "rust", "Rust", None, "cli", image_reserve.RUST_1, install=[*_rust_system_package_commands(root), "CARGO_HOME=/workspace/.sandbox_deps/cargo cargo fetch"], start="CARGO_HOME=/workspace/.sandbox_deps/cargo cargo run", confidence=0.62, reason="Cargo.toml exists."))
     if (root / "pom.xml").exists():
         candidates.append(AdapterCandidate("java-maven-cli", "java", "Java", None, "cli", image_reserve.JAVA_21, install=["mvn -Dmaven.repo.local=/workspace/.sandbox_deps/m2 -q -DskipTests dependency:go-offline"], start="mvn -Dmaven.repo.local=/workspace/.sandbox_deps/m2 -q exec:java", confidence=0.6, reason="pom.xml exists."))
-    shell = next(root.glob("*.sh"), None)
+    shell = next((path for path in root.glob("*.sh") if not _is_auxiliary_shell_script(path, root)), None)
     if shell:
         candidates.append(AdapterCandidate("shell-cli", "shell", "Shell", None, "cli", "bash:5.2", start=f"bash {shell.name}", confidence=0.55, reason="Shell entrypoint found."))
 
@@ -259,6 +261,19 @@ def _has_python(root: Path) -> bool:
     return any((root / name).exists() for name in ("requirements.txt", "pyproject.toml", "main.py", "app.py", "agent.py", "crew.py"))
 
 
+def _is_auxiliary_shell_script(script: Path, root: Path) -> bool:
+    if not _has_primary_project_manifest(root):
+        return False
+    lowered = script.name.lower()
+    if lowered in {"install.sh", "setup.sh", "bootstrap.sh", "configure.sh"}:
+        return True
+    return any(token in lowered for token in ("test", "demo", "example", "bench", "install", "setup", "bootstrap", "quiet-run"))
+
+
+def _has_primary_project_manifest(root: Path) -> bool:
+    return any((root / name).exists() for name in ("Cargo.toml", "package.json", "pyproject.toml", "requirements.txt", "go.mod", "pom.xml", "build.gradle", "build.gradle.kts"))
+
+
 def _python_install(root: Path) -> list[str]:
     use_venv = (root / "pyproject.toml").exists()
     commands = ["python -m venv /workspace/.sandbox_venv"] if use_venv else []
@@ -277,21 +292,50 @@ def _python_install(root: Path) -> list[str]:
 
 def _python_import_extras(root: Path) -> list[str]:
     text = _sample_text(root)
+    declared = f"{_read_text(root / 'pyproject.toml')}\n{_read_text(root / 'requirements.txt')}".lower()
     mapping = {
         "langchain_openai": "langchain-openai",
         "langchain_anthropic": "langchain-anthropic",
         "langchain_community": "langchain-community",
         "crewai_tools": "crewai-tools",
+        "click": "click",
+        "typer": "typer",
+        "rich": "rich",
+        "yaml": "PyYAML",
+        "dotenv": "python-dotenv",
+        "requests": "requests",
+        "httpx": "httpx",
+        "fastapi": "fastapi",
+        "uvicorn": "uvicorn",
+        "flask": "flask",
+        "pydantic_settings": "pydantic-settings",
     }
     extras = []
     for module, package in mapping.items():
-        if re.search(rf"\b(import|from)\s+{re.escape(module)}\b", text) and package not in _read_text(root / "pyproject.toml") and package not in _read_text(root / "requirements.txt"):
+        if re.search(rf"\b(import|from)\s+{re.escape(module)}\b", text) and package.lower() not in declared:
             extras.append(package)
+    if _uses_legacy_openai_api(text) and not _uses_modern_openai_client(text) and not re.search(r"openai\s*(?:[<~]=?|==)\s*0|openai\s*<\s*1", declared, re.I):
+        extras.append("openai<1")
     return extras
+
+
+def _uses_legacy_openai_api(text: str) -> bool:
+    return any(pattern in text for pattern in ("openai.ChatCompletion.create", "openai.Completion.create", "openai.Image.create", "openai.Audio."))
+
+
+def _uses_modern_openai_client(text: str) -> bool:
+    return re.search(r"from\s+openai\s+import\s+(?:AsyncOpenAI|OpenAI)\b|\b(?:AsyncOpenAI|OpenAI)\s*\(", text) is not None
 
 
 def _python_image(root: Path) -> str:
     return image_reserve.PYTHON_312
+
+
+def _python_fallback_framework(root: Path) -> str | None:
+    text = _sample_text(root).lower()
+    if any(token in text for token in ("textual.app", "from textual", "prompt_toolkit", "rich.prompt")):
+        return "Repository Terminal UI" if "git repository" in text or "ssh key" in text else "Terminal UI"
+    return None
 
 
 def _python_start(root: Path) -> str | None:
@@ -357,43 +401,77 @@ def _fake_llm_prefix() -> str:
 
 def _node_start(root: Path, package: dict[str, Any]) -> str:
     scripts = package.get("scripts", {}) if isinstance(package, dict) else {}
+    runner = "bun" if _node_uses_bun(root, package) else "npm"
     if "start" in scripts:
-        return "npm start"
+        return f"{runner} start"
     if "dev" in scripts:
-        return "npm run dev"
+        return f"{runner} run dev"
     for name in ("index.js", "server.js", "main.js", "src/index.js", "build/index.js", "dist/index.js"):
         if (root / name).exists():
             return f"node {name}"
     bin_field = package.get("bin") if isinstance(package, dict) else None
     if isinstance(bin_field, str):
-        return f"node {bin_field}"
+        return f"{'bun' if _node_uses_bun(root, package) else 'node'} {bin_field}"
     if isinstance(bin_field, dict) and bin_field:
-        return f"node {next(iter(bin_field.values()))}"
+        return f"{'bun' if _node_uses_bun(root, package) else 'node'} {next(iter(bin_field.values()))}"
     return "node -e \"console.log('No Node entrypoint detected')\""
 
 
 def _node_install(root: Path, package: dict[str, Any]) -> list[str]:
     scripts = package.get("scripts", {}) if isinstance(package, dict) else {}
-    commands = ["npm ci --ignore-scripts" if (root / "package-lock.json").exists() else "npm install --ignore-scripts"]
+    if _node_uses_bun(root, package):
+        commands = ["bun install --frozen-lockfile --ignore-scripts"]
+    else:
+        commands = ["npm ci --ignore-scripts" if (root / "package-lock.json").exists() else "npm install --ignore-scripts"]
     if "build" in scripts:
-        commands.append("npm run build")
+        commands.append("bun run build" if _node_uses_bun(root, package) else "npm run build")
     return commands
 
 
+def _node_image(root: Path, package: dict[str, Any]) -> str:
+    return image_reserve.BUN_1 if _node_uses_bun(root, package) else image_reserve.NODE_22
+
+
+def _node_uses_bun(root: Path, package: dict[str, Any] | None = None) -> bool:
+    package = package or {}
+    package_manager = str(package.get("packageManager") or "").lower()
+    scripts = package.get("scripts", {}) if isinstance(package.get("scripts"), dict) else {}
+    return (
+        (root / "bun.lock").exists()
+        or (root / "bun.lockb").exists()
+        or (root / ".bun-version").exists()
+        or package_manager.startswith("bun@")
+        or any("bun " in str(command).lower() for command in scripts.values())
+    )
+
+
+def _rust_system_package_commands(root: Path) -> list[str]:
+    manifest = _read_text(root / "Cargo.toml").lower()
+    packages = ["pkg-config", "libssl-dev"]
+    if any(token in manifest for token in ("keyring", "secret-service", "dbus", "zbus")):
+        packages.append("libdbus-1-dev")
+    if any(token in manifest for token in ("rusqlite", "sqlite")):
+        packages.append("libsqlite3-dev")
+    if any(token in manifest for token in ("clang", "bindgen", "rocksdb", "onnxruntime")):
+        packages.extend(["clang", "cmake"])
+    return [f"apt-get update && apt-get install -y --no-install-recommends {' '.join(dict.fromkeys(packages))}"]
+
+
 def _node_mcp_start(root: Path, package: dict[str, Any]) -> str:
+    runtime = "bun" if _node_uses_bun(root, package) else "node"
     bin_field = package.get("bin") if isinstance(package, dict) else None
     if isinstance(bin_field, str):
-        return f"node {bin_field}"
+        return f"{runtime} {bin_field}"
     if isinstance(bin_field, dict) and bin_field:
-        return f"node {next(iter(bin_field.values()))}"
+        return f"{runtime} {next(iter(bin_field.values()))}"
     scripts = package.get("scripts", {}) if isinstance(package, dict) else {}
     if "build" in scripts:
         for name in ("dist/index.js", "build/index.js"):
             if (root / name).exists() or (root / "src" / "index.ts").exists() or (root / "index.ts").exists():
-                return f"node {name}"
+                return f"{runtime} {name}"
     for name in ("index.js", "server.js", "main.js", "src/index.js", "build/index.js", "dist/index.js"):
         if (root / name).exists():
-            return f"node {name}"
+            return f"{runtime} {name}"
     if "start" in scripts:
         return "npm start"
     return _node_start(root, package)

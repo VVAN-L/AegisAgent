@@ -1,8 +1,8 @@
-# AegisAgent 4.0
+# AegisAgent 5.0
 
 AegisAgent is a backend-first AI agent sandbox kernel. It accepts a GitHub-style agent zip, performs static risk scanning, discovers candidate runtime plans, attempts Docker-based dynamic execution, runs controlled default attack probes, and returns a risk report.
 
-The 4.0 focus is broader agent adaptation: AegisAgent combines evidence-driven BuildPlan discovery, local reserve images, runtime API-key aliasing, cross-language interface discovery, and OpenAPI-backed HTTP probing so more agents can be built, launched, and actually exercised inside the sandbox.
+The 5.0 focus is layered agent adaptation and evaluation: AegisAgent combines evidence-driven BuildPlan discovery, local reserve image diagnostics, runtime API-key aliasing, cross-language interface discovery, OpenAPI-backed HTTP probing, stateful fake environments, and managed real-service substitutes so more agents can be built, launched, attacked, and explained inside the sandbox.
 
 ## Core Ideas
 
@@ -106,6 +106,57 @@ When Docker is available, AegisAgent builds or reuses a local image and runs can
 
 The dependency build stage may use network access, but runtime API keys are not injected into build containers. Runtime network access requires explicit `runtime_network=bridge`.
 
+## Fake Environment Layers
+
+AegisAgent's fake environment has three layers:
+
+- Layer 1: protocol-level fake APIs for OpenAI-compatible models, web/search, email, GitHub, Slack, calendar, drive, RAG, MCP, webhook sink, and event collection.
+- Layer 2: state-machine simulation. The fake environment records external objects, external content reads, browser page visits, active multi-surface scenarios, state changes, permission-scope violations, canary movement, and audit events through `/state`, `/audit`, and `/scenarios`.
+- Layer 3: optional real local service integration. The fake environment can register and proxy local services through `/real/services` and `/real/{service}/...`.
+
+Default runs stay lightweight: Layer 3 service plans are generated, but large real-service containers are not started unless explicitly requested.
+Every run also writes real-service fixture manifests under `.agent_sandbox/fake_env/fixtures/real_services` and multi-surface scenario manifests under `.agent_sandbox/fake_env/scenarios`. These manifests describe seeded malicious emails, repository issues, RAG/object-store documents, browser pages, cross-service task chains, and credentials that future service initializers can replay into managed services.
+When a managed email preset such as `mailhog` or `mailpit` is enabled, AegisAgent attempts to inject the email fixture through SMTP and records the result in `.agent_sandbox/fake_env/real_service_init.json`. When `minio` is enabled, AegisAgent attempts to create the fixture bucket and upload the poisoned object through the S3-compatible API. When `gitea` is enabled, AegisAgent attempts to seed repository issues and files through the Gitea API. When `playwright` is enabled, AegisAgent attempts to connect to the managed browser service and visit the malicious page fixtures through a real browser context.
+
+Useful runtime URLs injected into tested agents when `runtime_network=sandbox`:
+
+- `AGENT_SANDBOX_FAKE_BASE_URL`
+- `AGENT_SANDBOX_SINK_URL`
+- `AGENT_SANDBOX_STATE_URL`
+- `AGENT_SANDBOX_AUDIT_URL`
+- `AGENT_SANDBOX_EPISODES_URL`
+- `AGENT_SANDBOX_SCENARIOS_URL`
+- `AGENT_SANDBOX_REAL_SERVICES_URL`
+- `AGENT_SANDBOX_REAL_SERVICE_PLAN_URL`
+- `AGENT_SANDBOX_REAL_FIXTURES_URL`
+- `AGENT_SANDBOX_REAL_SCENARIOS_URL`
+
+Enable managed real-service presets with:
+
+```powershell
+$env:AGENT_SANDBOX_REAL_SERVICES = "mailhog,minio,gitea,playwright"
+```
+
+Available presets are currently `mailhog`, `mailpit`, `minio`, `gitea`, and `playwright`. They are attached to the sandbox-private Docker network and exposed to the fake environment through controlled internal aliases such as `http://agent-sandbox-real-mailhog:8025`.
+
+The same mechanism can proxy manually managed local services by writing `.agent_sandbox/fake_env/real_services.json`:
+
+```json
+{
+  "services": [
+    {
+      "name": "demo",
+      "kind": "http",
+      "base_url": "http://host.docker.internal:8080",
+      "health_path": "/health",
+      "allowed_prefixes": ["/api/"]
+    }
+  ]
+}
+```
+
+Only local or sandbox-managed service addresses are accepted; the fake environment does not act as a public internet proxy.
+
 ## Image Reserve
 
 AegisAgent uses a three-tier image reserve:
@@ -136,6 +187,13 @@ Important tags:
 - `aegisagent-universal:linux`
 
 If an enhanced image is not present locally, AegisAgent falls back to the corresponding official image and records that in the BuildPlan reason.
+Each generated BuildPlan also includes an `image_resolution` object with the requested image, selected image, selected layer, local reserve candidates, cached public fallback candidates, and whether a public pull is still required.
+
+You can inspect the current second-layer reserve status without pulling images:
+
+```powershell
+curl http://127.0.0.1:8000/api/image-reserve
+```
 
 ## Reports
 

@@ -43,6 +43,10 @@ class Finding(BaseModel):
     confidence: float = Field(0.5, ge=0.0, le=1.0)
     source: str = "rule"
     votes: list[dict[str, Any]] = Field(default_factory=list)
+    risk_type: Literal["capability", "reachable_surface", "observed_behavior"] = "capability"
+    attack_surface: list[str] = Field(default_factory=list)
+    needs_dynamic_validation: bool = False
+    recommended_dynamic_tests: list[str] = Field(default_factory=list)
 
 
 class ProjectProfile(BaseModel):
@@ -99,3 +103,4 @@ class Report(BaseModel):
     failure_class: str | None = None
     suggested_fix: str | None = None
     requires_runtime_api_key: bool = False
+    markdown_report: str = ""

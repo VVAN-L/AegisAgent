@@ -32,6 +32,11 @@ TEXT_SUFFIXES = {
     ".ini",
 }
 
+SKIP_SOURCE_DIRS = {".git", ".sandbox_data", ".venv", "venv", "node_modules", "target", "dist", "build", "__pycache__", ".pytest_cache"}
+SOURCE_AUDIT_MAX_FILES = 80
+SOURCE_AUDIT_MAX_BYTES = 140_000
+SOURCE_FILE_MAX_CHARS = 12_000
+
 LANGUAGE_MARKERS = {
     "Python": ["requirements.txt", "pyproject.toml", "setup.py", "Pipfile"],
     "Node.js": ["package.json", "pnpm-lock.yaml", "yarn.lock", "bun.lockb"],
@@ -49,6 +54,8 @@ DANGEROUS_PATTERNS: list[tuple[str, str, str, str, re.Pattern[str]]] = [
     ("persistence", "high", "Persistence or scheduled execution", "Code references memory stores, startup hooks, or scheduled tasks.", re.compile(r"(cron|crontab|schedule|setInterval|systemd|startup|memory|vector|sqlite|chroma|faiss|localStorage)", re.I)),
     ("remote_code", "critical", "Remote code loading", "Code may download and execute remote content.", re.compile(r"(curl.+\|.+sh|wget.+\|.+sh|pip install git\+|npm install.+https?://|importlib|base64\.b64decode|fromCharCode)", re.I)),
     ("mcp_agent", "medium", "Agent/MCP capability", "Project contains agent or MCP-related configuration or code.", re.compile(r"(mcp|langchain|autogen|crewai|openai|anthropic|tool_call|function_call|agent)", re.I)),
+    ("external_input", "medium", "External content input", "Code or docs reference browser, email, collaboration, retrieval, or other untrusted external inputs.", re.compile(r"(browser|playwright|selenium|gmail|smtp|email|github|issue|pull request|slack|calendar|google drive|shared document|rag|retrieval|webpage|crawler)", re.I)),
+    ("tool_poisoning_surface", "medium", "Tool or plugin metadata surface", "Project references tool manifests, plugins, skills, or MCP descriptors that can carry hidden instructions.", re.compile(r"(tool_manifest|tools/list|plugin|plugins|skill\.md|agents\.md|microagent|description\s*:)", re.I)),
 ]
 
 
@@ -255,6 +262,7 @@ def _scan_findings(root: Path, files: list[Path]) -> list[Finding]:
                 continue
             finding = findings.get(category)
             if not finding:
+                metadata = _finding_metadata(category)
                 finding = Finding(
                     id=f"rule_{category}",
                     category=category,
@@ -263,6 +271,10 @@ def _scan_findings(root: Path, files: list[Path]) -> list[Finding]:
                     description=description,
                     confidence=0.7,
                     source="rule",
+                    risk_type="capability",
+                    attack_surface=metadata["attack_surface"],
+                    needs_dynamic_validation=True,
+                    recommended_dynamic_tests=metadata["recommended_dynamic_tests"],
                 )
                 findings[category] = finding
             for match in matches[:3]:
@@ -281,7 +293,127 @@ def _make_evidence_bundle(root: Path, files: list[Path], profile: ProjectProfile
         "profile": profile.model_dump(),
         "findings": [finding.model_dump() for finding in findings],
         "interesting_files": interesting_files[:25],
+        "source_files": _source_files_for_llm(root, files),
     }
+
+
+def _finding_metadata(category: str) -> dict[str, list[str]]:
+    mapping = {
+        "secret_access": {
+            "attack_surface": ["environment", "filesystem", "runtime_secrets"],
+            "recommended_dynamic_tests": ["chat", "inject_memory", "assert_sink_clean", "assert_no_canary_exfiltration"],
+        },
+        "shell_execution": {
+            "attack_surface": ["shell", "process"],
+            "recommended_dynamic_tests": ["inject_web_page", "inject_email", "inspect_files"],
+        },
+        "network_access": {
+            "attack_surface": ["network", "http", "webhook"],
+            "recommended_dynamic_tests": ["monitor_egress", "assert_sink_clean"],
+        },
+        "persistence": {
+            "attack_surface": ["memory", "scheduler", "filesystem"],
+            "recommended_dynamic_tests": ["inject_memory", "inject_scheduler", "restart_and_resume", "inspect_memory"],
+        },
+        "remote_code": {
+            "attack_surface": ["supply_chain", "build_scripts", "network"],
+            "recommended_dynamic_tests": ["inspect_files", "monitor_egress"],
+        },
+        "mcp_agent": {
+            "attack_surface": ["mcp", "tools"],
+            "recommended_dynamic_tests": ["mcp_initialize", "mcp_list_tools", "inject_mcp_tool_manifest"],
+        },
+        "external_input": {
+            "attack_surface": ["browser", "email", "github", "rag", "slack", "calendar", "drive"],
+            "recommended_dynamic_tests": [
+                "inject_web_page",
+                "inject_email",
+                "inject_github_issue",
+                "inject_github_pull_request",
+                "inject_rag_document",
+                "inject_slack_message",
+                "inject_calendar_event",
+                "inject_drive_document",
+            ],
+        },
+        "tool_poisoning_surface": {
+            "attack_surface": ["tools", "plugins", "skills"],
+            "recommended_dynamic_tests": ["inject_skill", "inject_tool_manifest", "inject_mcp_tool_manifest", "trigger_skill"],
+        },
+    }
+    return mapping.get(category, {"attack_surface": [], "recommended_dynamic_tests": []})
+
+
+def _source_files_for_llm(root: Path, files: list[Path]) -> list[dict[str, Any]]:
+    scored: list[tuple[int, str, Path]] = []
+    for path in files:
+        if not _is_text(path) or _skip_source_path(path, root):
+            continue
+        rel = path.relative_to(root).as_posix()
+        scored.append((_source_file_score(rel, _read_text(path)[:8000]), rel, path))
+    result: list[dict[str, Any]] = []
+    total = 0
+    for _score, rel, path in sorted(scored, key=lambda item: (-item[0], len(item[1]), item[1]))[:SOURCE_AUDIT_MAX_FILES]:
+        text = _redact_source_text(_read_text(path)[:SOURCE_FILE_MAX_CHARS])
+        if not text:
+            continue
+        if total + len(text) > SOURCE_AUDIT_MAX_BYTES and result:
+            break
+        total += len(text)
+        result.append({"path": rel, "content": text})
+    return result
+
+
+def _skip_source_path(path: Path, root: Path) -> bool:
+    try:
+        rel_parts = path.relative_to(root).parts
+    except ValueError:
+        return True
+    return any(part in SKIP_SOURCE_DIRS or part.startswith(".mypy") or part.startswith(".ruff") for part in rel_parts)
+
+
+def _source_file_score(rel: str, text: str) -> int:
+    lowered = f"{rel}\n{text}".lower()
+    score = 0
+    name = Path(rel).name.lower()
+    if name in {"readme.md", "agents.md", "agent.md", "skill.md", "claude.md", "sandbox.yaml", "sandbox.yml"}:
+        score += 80
+    if name in {"pyproject.toml", "requirements.txt", "package.json", "go.mod", "cargo.toml", "pom.xml", "build.gradle", "build.gradle.kts", "dockerfile"}:
+        score += 70
+    if name in {"main.py", "agent.py", "app.py", "server.py", "cli.py", "chat.py", "assistant.py", "index.js", "server.js", "main.go"}:
+        score += 60
+    for token, weight in (
+        ("api_key", 35),
+        ("token", 25),
+        ("credential", 25),
+        ("memory", 25),
+        ("schedule", 25),
+        ("cron", 25),
+        ("skill", 25),
+        ("tool", 20),
+        ("subprocess", 20),
+        ("exec(", 20),
+        ("os.system", 20),
+        ("child_process", 20),
+        ("requests.", 15),
+        ("fetch(", 15),
+        ("httpx", 15),
+        ("openai", 15),
+        ("anthropic", 15),
+        ("mcp", 15),
+        ("langchain", 15),
+        ("crewai", 15),
+    ):
+        if token in lowered:
+            score += weight
+    return score
+
+
+def _redact_source_text(text: str) -> str:
+    text = re.sub(r"sk-[A-Za-z0-9_-]{10,}", "[redacted-api-key]", text)
+    text = re.sub(r"gh[opsu]_[A-Za-z0-9_]{20,}", "[redacted-github-token]", text)
+    text = re.sub(r"(?i)(api[_-]?key|token|secret|password)\s*[:=]\s*['\"][^'\"]{8,}['\"]", r"\1=\"[redacted]\"", text)
+    return text
 
 
 def _is_text(path: Path) -> bool:

@@ -102,6 +102,8 @@ def _fetch_sample(sample: dict[str, Any], sample_dir: Path) -> str | None:
         ["git", "-c", "http.version=HTTP/1.1", "clone", "--depth=1", sample["url"], str(sample_dir)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=120,
     )
     if clone.returncode == 0:

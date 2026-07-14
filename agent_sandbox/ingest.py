@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import shutil
 import zipfile
 from dataclasses import dataclass
@@ -27,7 +28,7 @@ def safe_extract_zip(zip_path: Path, workspace: Path) -> IngestResult:
         raise IngestError(f"Zip is too large. Limit is {MAX_ZIP_BYTES} bytes.")
     extract_dir = workspace / "source"
     if extract_dir.exists():
-        shutil.rmtree(extract_dir)
+        safe_rmtree(extract_dir)
     extract_dir.mkdir(parents=True)
     warnings: list[str] = []
     total = 0
@@ -56,10 +57,10 @@ def safe_extract_zip(zip_path: Path, workspace: Path) -> IngestResult:
                 if not str(target).startswith(str(extract_dir.resolve())):
                     raise IngestError(f"Unsafe extraction target: {info.filename}")
                 if name.endswith("/"):
-                    target.mkdir(parents=True, exist_ok=True)
+                    os.makedirs(_fs_path(target), exist_ok=True)
                     continue
-                target.parent.mkdir(parents=True, exist_ok=True)
-                with archive.open(info) as src, target.open("wb") as dst:
+                os.makedirs(_fs_path(target.parent), exist_ok=True)
+                with archive.open(info) as src, open(_fs_path(target), "wb") as dst:
                     shutil.copyfileobj(src, dst)
                 count += 1
     except zipfile.BadZipFile as exc:
@@ -74,3 +75,19 @@ def _find_project_root(extract_dir: Path) -> Path:
         return children[0]
     return extract_dir
 
+
+def _fs_path(path: Path) -> str:
+    value = str(path)
+    if os.name != "nt":
+        return value
+    if value.startswith("\\\\?\\"):
+        return value
+    if value.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + value[2:]
+    return "\\\\?\\" + value
+
+
+def safe_rmtree(path: Path) -> None:
+    if not path.exists():
+        return
+    shutil.rmtree(_fs_path(path))

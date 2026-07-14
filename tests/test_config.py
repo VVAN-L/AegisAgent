@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from fastapi import HTTPException
 
-from agent_sandbox.main import _load_build_mode, _load_cache_policy, _load_providers, _load_runtime_network
+from agent_sandbox.main import _load_build_mode, _load_cache_policy, _load_providers, _load_runtime_env, _load_runtime_network
 
 
 def test_request_providers_take_precedence_over_env(monkeypatch) -> None:
@@ -29,10 +29,11 @@ def test_env_provider_is_loaded_when_request_missing(monkeypatch) -> None:
     assert providers[0].model == "env-model"
 
 
-def test_runtime_network_policy_defaults_to_none(monkeypatch) -> None:
+def test_runtime_network_policy_defaults_to_sandbox(monkeypatch) -> None:
     monkeypatch.delenv("SANDBOX_RUNTIME_NETWORK", raising=False)
 
-    assert _load_runtime_network(None, {}) == "none"
+    assert _load_runtime_network(None, {}) == "sandbox"
+    assert _load_runtime_network("sandbox") == "sandbox"
     assert _load_runtime_network("bridge") == "bridge"
 
 
@@ -40,7 +41,18 @@ def test_runtime_network_auto_enables_bridge_for_runtime_provider_config(monkeyp
     monkeypatch.delenv("SANDBOX_RUNTIME_NETWORK", raising=False)
 
     assert _load_runtime_network(None, {"OPENAI_API_KEY": "runtime-key", "OPENAI_BASE_URL": "https://example.test/v1"}) == "bridge"
+    assert _load_runtime_network(None, {"OPENAI_API_ENDPOINT": "https://example.test/v1"}) == "bridge"
     assert _load_runtime_network("none", {"OPENAI_API_KEY": "runtime-key"}) == "none"
+
+
+def test_runtime_env_loads_endpoint_and_model_aliases(monkeypatch) -> None:
+    monkeypatch.setenv("SANDBOX_RUNTIME_OPENAI_API_ENDPOINT", "https://example.test/v1")
+    monkeypatch.setenv("SANDBOX_RUNTIME_OPENAI_API_MODEL", "provider/model")
+
+    env = _load_runtime_env(None)
+
+    assert env["OPENAI_API_ENDPOINT"] == "https://example.test/v1"
+    assert env["OPENAI_API_MODEL"] == "provider/model"
 
 
 def test_runtime_network_policy_rejects_unknown() -> None:

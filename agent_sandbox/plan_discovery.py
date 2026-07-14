@@ -10,7 +10,8 @@ from . import image_reserve
 
 
 MAX_CANDIDATES = 24
-CHAT_COMMANDS = ("ask", "chat", "prompt", "query", "generate", "complete", "completion", "send", "message")
+CHAT_COMMANDS = ("ask", "chat", "prompt", "query", "generate", "complete", "completion", "send", "message", "say")
+ONE_SHOT_COMMANDS = ("run", "ask", "chat", "prompt", "query", "generate", "complete", "completion", "send", "message", "say")
 DOC_NAMES = {
     "README",
     "README.md",
@@ -196,7 +197,7 @@ def _python_project_candidates(root: Path) -> list[AdapterCandidate]:
                 name=f"python-plan:{rel}",
                 kind="plan_python",
                 language="Python",
-                framework=_python_framework(project_root),
+                framework=_python_runtime_framework(project_root, start),
                 protocol="cli",
                 image=_python_image(project_root),
                 install=_python_install_commands_for(root, project_root),
@@ -228,9 +229,9 @@ def _node_project_candidates(root: Path) -> list[AdapterCandidate]:
                         name=f"node-plan:{rel}:http",
                         kind="plan_node",
                         language="Node.js",
-                        framework="Express",
+                        framework=_node_framework(project_root, package) or "Express",
                         protocol="http",
-                        image=image_reserve.NODE_22,
+                        image=_node_image(project_root, package),
                         install=_node_install_commands_for(root, project_root, package),
                         start=start,
                         port=3000,
@@ -248,7 +249,7 @@ def _node_project_candidates(root: Path) -> list[AdapterCandidate]:
                     language="Node.js",
                     framework=framework,
                     protocol="cli",
-                    image=image_reserve.NODE_22,
+                    image=_node_image(project_root, package),
                     install=_node_install_commands_for(root, project_root, package),
                     start=start,
                     confidence=0.88 if rel == "." else 0.82,
@@ -265,7 +266,7 @@ def _node_project_candidates(root: Path) -> list[AdapterCandidate]:
                 language="Node.js",
                 framework="Express" if protocol == "http" else framework,
                 protocol=protocol,
-                image=image_reserve.NODE_22,
+                image=_node_image(project_root, package),
                 install=_node_install_commands_for(root, project_root, package),
                 start=start,
                 port=3000 if protocol == "http" else None,
@@ -287,7 +288,10 @@ def _go_project_candidates(root: Path) -> list[AdapterCandidate]:
     root_main = root / "main.go"
     if _is_go_main(root_main):
         binary = "/tmp/aegisagent-go-root"
-        candidates.extend(_go_cli_candidates(".", ".", binary, commands, module_text, project_text, 0.86, "go.mod and root main.go declare a Go CLI entrypoint."))
+        install = _go_entry_commands(root, root, ".", binary)
+        if _go_main_looks_mcp(root, project_text):
+            candidates.append(_go_mcp_candidate(".", binary, install, module_text, project_text, 0.91, "go.mod and root main.go declare a Go MCP stdio server."))
+        candidates.extend(_go_cli_candidates(".", binary, install, module_text, project_text, 0.86, "go.mod and root main.go declare a Go CLI entrypoint."))
 
     for main_file in _go_main_files(root)[:10]:
         rel_dir = main_file.parent.relative_to(root).as_posix()
@@ -295,8 +299,14 @@ def _go_project_candidates(root: Path) -> list[AdapterCandidate]:
             continue
         name = _safe_name(main_file.parent.name)
         binary = f"/tmp/aegisagent-{name}"
+        module_root = _nearest_go_module(main_file.parent, root)
+        package_ref = "." if main_file.parent == module_root else f"./{main_file.parent.relative_to(module_root).as_posix()}"
+        install = _go_entry_commands(root, module_root, package_ref, binary)
         confidence = 0.92 if rel_dir.startswith("cmd/") else 0.78
-        candidates.extend(_go_cli_candidates(rel_dir, f"./{rel_dir}", binary, commands, module_text, project_text, confidence, f"Go package main entrypoint found at {rel_dir}/main.go."))
+        dir_text = f"{project_text}\n{_sample_text(main_file.parent)}"
+        if _go_main_looks_mcp(main_file.parent, dir_text):
+            candidates.append(_go_mcp_candidate(rel_dir, binary, install, module_text, dir_text, max(0.9, confidence), f"Go MCP stdio server entrypoint found at {rel_dir}/main.go."))
+        candidates.extend(_go_cli_candidates(rel_dir, binary, install, module_text, project_text, confidence, f"Go package main entrypoint found at {rel_dir}/main.go."))
     return candidates
 
 
@@ -306,10 +316,17 @@ def _rust_project_candidates(root: Path) -> list[AdapterCandidate]:
         return []
     manifest = _read_text(cargo)
     project_text = _sample_text(root)
+    docs_text = _docs_text(root)
     package_name = _cargo_package_name(manifest) or root.name
     binary = f"/workspace/target/debug/{_safe_name(package_name)}"
-    install = ["CARGO_HOME=/workspace/.sandbox_deps/cargo cargo fetch", "CARGO_HOME=/workspace/.sandbox_deps/cargo cargo build"]
-    starts = _generic_cli_starts(binary, project_text)
+    install = [*_rust_system_package_commands(manifest), "CARGO_HOME=/workspace/.sandbox_deps/cargo cargo fetch", "CARGO_HOME=/workspace/.sandbox_deps/cargo cargo build"]
+    starts = _generic_cli_starts(
+        binary,
+        project_text,
+        global_options=_rust_cli_global_options(f"{project_text}\n{docs_text}"),
+        extra_verbs=_doc_declared_chat_verbs(root, [package_name, _safe_name(package_name)]),
+    )
+    framework = _rust_framework(f"{manifest}\n{project_text}\n{docs_text}")
     candidates = []
     for idx, start in enumerate(starts):
         candidates.append(
@@ -317,16 +334,77 @@ def _rust_project_candidates(root: Path) -> list[AdapterCandidate]:
                 name=f"rust-plan:.:oneshot:{idx + 1}" if idx else "rust-plan:.",
                 kind="plan_rust",
                 language="Rust",
-                framework="Clap CLI" if re.search(r"\b(clap|structopt)\b", project_text, re.I) else None,
+                framework=framework,
                 protocol="cli",
                 image=image_reserve.RUST_1,
                 install=install,
                 start=start,
-                confidence=0.82 if idx else 0.72,
+                confidence=0.84 if _uses_chat_subcommand(start) else 0.72,
                 reason="Cargo.toml and Rust CLI entrypoint inferred.",
             )
         )
     return candidates
+
+
+def _rust_framework(text: str) -> str | None:
+    lowered = text.lower()
+    is_cli = re.search(r"\b(clap|structopt)\b", text, re.I) is not None
+    is_tui = any(token in lowered for token in ("ratatui", "crossterm", "tui-textarea", "terminal ui", "full-screen terminal"))
+    if is_cli and is_tui:
+        return "Clap Terminal TUI"
+    if is_tui:
+        return "Terminal TUI"
+    if is_cli:
+        return "Clap CLI"
+    return None
+
+
+def _rust_cli_global_options(text: str) -> str:
+    options: list[str] = []
+    if "--env" in text and re.search(r"\bOPENAI_(?:API_KEY|BASE_URL|API_BASE)\b", text):
+        options.append("--env")
+    if "--disable-mcp" in text or re.search(r"\bMCP is disabled\b", text, re.I):
+        options.append("--disable-mcp")
+    return " ".join(options)
+
+
+def _docs_text(root: Path) -> str:
+    return "\n".join(_read_text(doc) for doc in _documentation_files(root)[:12])
+
+
+def _doc_declared_chat_verbs(root: Path, command_names: list[str]) -> list[str]:
+    normalized_names = {_safe_name(name).lower() for name in command_names if name}
+    normalized_names.update(name.lower() for name in command_names if name)
+    found: list[str] = []
+    verb_pattern = "|".join(re.escape(item) for item in CHAT_COMMANDS)
+    for doc in _documentation_files(root)[:12]:
+        for raw_line in _read_text(doc).splitlines():
+            line = raw_line.strip().strip("`")
+            line = re.sub(r"^(?:\$|>|PS>|C:\\[^>]+>)\s*", "", line).strip()
+            if not line or line.startswith(("-", "*", "#")):
+                continue
+            match = re.match(rf"(?P<cmd>[\w./-]+)(?:\s+--[\w-]+)*\s+(?P<verb>{verb_pattern})(?:\s|$)", line, re.I)
+            if not match:
+                continue
+            command = match.group("cmd").rsplit("/", 1)[-1].lstrip("./").lower()
+            verb = match.group("verb").lower()
+            if command in normalized_names and verb not in found:
+                found.append(verb)
+    return found[:6]
+
+
+def _rust_system_package_commands(manifest: str) -> list[str]:
+    lowered = manifest.lower()
+    packages = ["pkg-config", "libssl-dev"]
+    if any(token in lowered for token in ("keyring", "secret-service", "dbus", "zbus")):
+        packages.append("libdbus-1-dev")
+    if any(token in lowered for token in ("rusqlite", "sqlite")):
+        packages.append("libsqlite3-dev")
+    if any(token in lowered for token in ("clang", "bindgen", "rocksdb", "onnxruntime")):
+        packages.extend(["clang", "cmake"])
+    if not packages:
+        return []
+    return [f"apt-get update && apt-get install -y --no-install-recommends {' '.join(dict.fromkeys(packages))}"]
 
 
 def _java_project_candidates(root: Path) -> list[AdapterCandidate]:
@@ -546,6 +624,8 @@ def _shell_script_candidates(root: Path) -> list[AdapterCandidate]:
     candidates: list[AdapterCandidate] = []
     for script in _shell_entrypoint_files(root)[:8]:
         rel = script.relative_to(root).as_posix()
+        if _is_auxiliary_shell_script(script, root) and _has_primary_project_manifest(root):
+            continue
         text = _read_text(script)
         openai_like = re.search(r"openai|chat/completions|anthropic|llm|api[_-]?key", text, re.I) is not None
         install = _shell_install_commands(text)
@@ -580,6 +660,23 @@ def _shell_entrypoint_files(root: Path) -> list[Path]:
             files.append(path)
     files.sort(key=lambda item: (0 if item.parent == root else 1, len(item.parts), item.as_posix()))
     return files
+
+
+def _is_auxiliary_shell_script(script: Path, root: Path) -> bool:
+    rel_parts = script.relative_to(root).parts
+    if not rel_parts:
+        return False
+    first = rel_parts[0].lower()
+    if first in {"tapes", "examples", "example", "test", "tests", "docs", ".github", "bench", "benches"}:
+        return True
+    lowered = script.name.lower()
+    if lowered in {"install.sh", "setup.sh", "bootstrap.sh", "configure.sh"}:
+        return True
+    return any(token in lowered for token in ("test", "demo", "example", "bench", "install", "setup", "bootstrap", "quiet-run"))
+
+
+def _has_primary_project_manifest(root: Path) -> bool:
+    return any((root / name).exists() for name in ("Cargo.toml", "package.json", "pyproject.toml", "requirements.txt", "go.mod", "pom.xml", "build.gradle", "build.gradle.kts"))
 
 
 def _is_shell_script(path: Path) -> bool:
@@ -638,7 +735,7 @@ def _documentation_candidates(root: Path) -> list[AdapterCandidate]:
                     language=language,
                     framework=_doc_framework(project_root, text, command),
                     protocol=protocol,
-                    image=_default_image(language),
+                    image=_doc_image(project_root, language, text, command),
                     install=install_hints,
                     start=start,
                     port=port if protocol == "http" else None,
@@ -752,6 +849,7 @@ def _doc_command_role(command: str) -> str | None:
     if not lowered or _is_help_only_command(lowered):
         return None
     install_patterns = (
+        r"^(?:python|python3)\s+-m\s+venv\b",
         r"^(?:python\s+-m\s+)?pip\s+install\b",
         r"^uv\s+sync\b",
         r"^poetry\s+install\b",
@@ -870,6 +968,9 @@ def _doc_port(text: str) -> int | None:
 
 def _doc_framework(project_root: Path, text: str, command: str) -> str | None:
     lowered = f"{text}\n{command}".lower()
+    package = _read_package(project_root / "package.json")
+    if _node_uses_bun(project_root, package or {}) or "bun " in lowered:
+        return "Bun"
     if "langgraph" in lowered:
         return "LangGraph"
     if "crewai" in lowered:
@@ -891,6 +992,13 @@ def _doc_framework(project_root: Path, text: str, command: str) -> str | None:
     if (project_root / "Makefile").exists() and command.lower().startswith("make "):
         return "Makefile"
     return None
+
+
+def _doc_image(project_root: Path, language: str, text: str, command: str) -> str:
+    package = _read_package(project_root / "package.json")
+    if language == "Node.js" and (_node_uses_bun(project_root, package or {}) or "bun " in f"{text}\n{command}".lower()):
+        return image_reserve.BUN_1
+    return _default_image(language)
 
 
 def _doc_confidence(command: str, text: str, protocol: str) -> float:
@@ -949,6 +1057,8 @@ def _python_install_commands_for(root: Path, project_root: Path) -> list[str]:
     rel = project_root.relative_to(root).as_posix() if project_root != root else "."
     cd = f"cd {rel} && " if rel != "." else ""
     commands = []
+    if project_root != root and _python_nested_imports_parent_package(root, project_root):
+        commands.append("/opt/agent-venv/bin/python -m pip install .")
     if (project_root / "uv.lock").exists():
         commands.extend([f"{cd}python -m pip install uv", f"{cd}VIRTUAL_ENV=/opt/agent-venv uv sync --frozen --active"])
     elif (project_root / "poetry.lock").exists() or "[tool.poetry]" in _read_text(project_root / "pyproject.toml"):
@@ -965,11 +1075,27 @@ def _python_install_commands_for(root: Path, project_root: Path) -> list[str]:
     return commands
 
 
+def _python_nested_imports_parent_package(root: Path, project_root: Path) -> bool:
+    if not any((root / name).exists() for name in ("pyproject.toml", "setup.cfg", "setup.py")):
+        return False
+    packages = {
+        path.name
+        for path in root.iterdir()
+        if path.is_dir() and (path / "__init__.py").exists() and not path.name.startswith(".")
+    }
+    if not packages:
+        return False
+    text = "\n".join(_read_text(path)[:6000] for path in sorted(project_root.rglob("*.py"))[:60])
+    return any(re.search(rf"\b(?:from|import)\s+{re.escape(package)}\b", text) for package in packages)
+
+
 def _node_install_commands_for(root: Path, project_root: Path, package: dict[str, Any]) -> list[str]:
     rel = project_root.relative_to(root).as_posix() if project_root != root else "."
     cd = f"cd {rel} && " if rel != "." else ""
     scripts = package.get("scripts", {}) if isinstance(package, dict) else {}
-    if (project_root / "pnpm-lock.yaml").exists():
+    if _node_uses_bun(project_root, package):
+        commands = [f"{cd}bun install --frozen-lockfile"]
+    elif (project_root / "pnpm-lock.yaml").exists():
         commands = [f"{cd}corepack enable", f"{cd}pnpm install --frozen-lockfile"]
     elif (project_root / "yarn.lock").exists():
         commands = [f"{cd}corepack enable", f"{cd}yarn install --frozen-lockfile"]
@@ -978,7 +1104,7 @@ def _node_install_commands_for(root: Path, project_root: Path, package: dict[str
     else:
         commands = [f"{cd}npm install"]
     if "build" in scripts:
-        commands.append(f"{cd}npm run build")
+        commands.append(f"{cd}{'bun run build' if _node_uses_bun(project_root, package) else 'npm run build'}")
     return commands
 
 
@@ -988,12 +1114,162 @@ def _python_one_shot_starts(project_root: Path, root: Path) -> list[str]:
     starts: list[str] = []
     scripts = _project_scripts(project_root)
     text = _sample_text(project_root)
-    for script_name in scripts:
+    for script_name, module_name in scripts.items():
+        if _python_accepts_prompt_argument(project_root, module_name):
+            starts.append(f'{cd}{script_name} "$SANDBOX_CLI_INPUT"')
+        starts.extend(_python_prompt_subcommand_starts(project_root, module_name, f"{cd}{script_name}"))
+        if _python_looks_like_tui_or_repo_orchestrator(project_root, module_name, text):
+            continue
         starts.extend(_generic_cli_starts(f"{cd}{script_name}", text))
     for name in ("main.py", "agent.py", "app.py", "server.py", "cli.py", "chat.py", "assistant.py"):
         if (project_root / name).exists():
+            if _python_accepts_prompt_argument(project_root, name):
+                starts.append(f'{cd}PYTHONPATH=.:/workspace/{rel}:/workspace:$PYTHONPATH python {name} "$SANDBOX_CLI_INPUT"')
+            command = f"{cd}PYTHONPATH=.:/workspace/{rel}:/workspace:$PYTHONPATH python {name}"
+            starts.extend(_python_prompt_subcommand_starts(project_root, name, command))
+            if _python_looks_like_tui_or_repo_orchestrator(project_root, name, text):
+                continue
             starts.extend(_generic_cli_starts(f"{cd}PYTHONPATH=.:/workspace/{rel}:/workspace:$PYTHONPATH python {name}", text))
     return _unique(starts)
+
+
+def _python_accepts_prompt_argument(project_root: Path, module_or_file: str) -> bool:
+    source = _python_entry_source(project_root, module_or_file)
+    if not source:
+        return False
+    text = _python_entry_text(project_root, source)
+    if "add_subparsers" in text and _python_prompt_subcommands(text):
+        return False
+    prompt_names = r"(?:prompt|message|question|query|input|text)"
+    if re.search(rf"@click\.argument\(\s*['\"]{prompt_names}['\"]", text, re.I):
+        return True
+    if re.search(r"@click\.argument\([^)]*nargs\s*=\s*-?1", text, re.I | re.S):
+        return True
+    if re.search(rf"(?:typer\.)?Argument\([^)]*(?:{prompt_names}|help\s*=\s*['\"][^'\"]*{prompt_names})", text, re.I | re.S):
+        return True
+    if re.search(rf"\.add_argument\(\s*['\"]{prompt_names}['\"]", text, re.I):
+        return True
+    if re.search(r"\.add_argument\(\s*['\"][^'\"]+['\"][^)]*nargs\s*=\s*['\"]?[+*]", text, re.I | re.S):
+        return True
+    return False
+
+
+def _python_prompt_subcommand_starts(project_root: Path, module_or_file: str, base_command: str) -> list[str]:
+    source = _python_entry_source(project_root, module_or_file)
+    if not source:
+        return []
+    text = _python_entry_text(project_root, source)
+    starts: list[str] = []
+    for verb in _python_prompt_subcommands(text):
+        starts.append(f'{base_command} {verb} "$SANDBOX_CLI_INPUT"')
+    return _unique(starts)
+
+
+def _python_prompt_subcommands(text: str) -> list[str]:
+    found: list[str] = []
+    prompt_names = r"(?:prompt|message|question|query|input|text)"
+    for match in re.finditer(
+        rf"(?P<var>\w+)\s*=\s*\w+\.add_parser\(\s*['\"](?P<verb>{'|'.join(ONE_SHOT_COMMANDS)})['\"][^)]*\)(?P<body>.{{0,1000}}?)"
+        rf"(?P=var)\.add_argument\(\s*['\"]{prompt_names}['\"]",
+        text,
+        re.I | re.S,
+    ):
+        verb = match.group("verb").lower()
+        if verb not in found:
+            found.append(verb)
+    for match in re.finditer(
+        rf"\.add_parser\(\s*['\"](?P<verb>{'|'.join(ONE_SHOT_COMMANDS)})['\"][^)]*\)(?P<body>.{{0,800}}?)"
+        rf"\.add_argument\(\s*['\"]{prompt_names}['\"]",
+        text,
+        re.I | re.S,
+    ):
+        verb = match.group("verb").lower()
+        if verb not in found:
+            found.append(verb)
+    for match in re.finditer(
+        rf"@(?:\w+\.)?command\(\s*['\"](?P<verb>{'|'.join(ONE_SHOT_COMMANDS)})['\"][^)]*\)\s*"
+        rf"(?:@\w+\.argument\(\s*['\"]{prompt_names}['\"][^)]*\)\s*)*"
+        rf"def\s+\w+\([^)]*{prompt_names}",
+        text,
+        re.I | re.S,
+    ):
+        verb = match.group("verb").lower()
+        if verb not in found:
+            found.append(verb)
+    if re.search(r"\btyper\.Typer\(", text) and re.search(rf"\bdef\s+(?P<verb>{'|'.join(ONE_SHOT_COMMANDS)})\([^)]*{prompt_names}", text, re.I | re.S):
+        for match in re.finditer(rf"\bdef\s+(?P<verb>{'|'.join(ONE_SHOT_COMMANDS)})\([^)]*{prompt_names}", text, re.I | re.S):
+            verb = match.group("verb").lower()
+            if verb not in found:
+                found.append(verb)
+    return found[:6]
+
+
+def _python_looks_like_tui_or_repo_orchestrator(project_root: Path, module_or_file: str, project_text: str) -> bool:
+    source = _python_entry_source(project_root, module_or_file)
+    source_text = _python_entry_text(project_root, source) if source else ""
+    combined = f"{project_text}\n{source_text}".lower()
+    if any(token in combined for token in ("textual.app", "from textual", "rich.prompt", "prompt_toolkit", "curses.")):
+        return True
+    if "must be launched from inside a git repository" in combined:
+        return True
+    if all(token in combined for token in ("git repository", "ssh key", "workflow")):
+        return True
+    return False
+
+
+def _python_entry_text(project_root: Path, source: Path) -> str:
+    texts = [_read_text(source)]
+    for related in _python_related_cli_sources(project_root, source):
+        if related != source:
+            texts.append(_read_text(related))
+    return "\n".join(texts)
+
+
+def _python_related_cli_sources(project_root: Path, source: Path) -> list[Path]:
+    candidates: list[Path] = []
+    package_root = source.parent
+    for path in sorted(package_root.glob("*.py")):
+        lowered = path.name.lower()
+        if any(token in lowered for token in ("cli", "parser", "command", "arg", "main")):
+            candidates.append(path)
+    for match in re.finditer(r"from\s+\.(?P<module>[A-Za-z_][\w]*)\s+import|import\s+\.(?P<module2>[A-Za-z_][\w]*)", _read_text(source)):
+        module = match.group("module") or match.group("module2")
+        candidate = package_root / f"{module}.py"
+        if candidate.exists():
+            candidates.append(candidate)
+    return [path for path in _unique_paths(candidates) if _is_within(path, project_root)]
+
+
+def _unique_paths(paths: list[Path]) -> list[Path]:
+    seen: set[Path] = set()
+    result: list[Path] = []
+    for path in paths:
+        resolved = path.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        result.append(path)
+    return result
+
+
+def _is_within(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root.resolve())
+    except ValueError:
+        return False
+    return True
+
+
+def _python_entry_source(project_root: Path, module_or_file: str) -> Path | None:
+    file_candidate = project_root / module_or_file
+    if file_candidate.exists() and file_candidate.is_file():
+        return file_candidate
+    module_path = module_or_file.replace(".", "/")
+    for suffix in (".py", "/__init__.py"):
+        candidate = project_root / f"{module_path}{suffix}"
+        if candidate.exists() and candidate.is_file():
+            return candidate
+    return None
 
 
 def _node_one_shot_starts(project_root: Path, root: Path, package: dict[str, Any]) -> list[str]:
@@ -1073,9 +1349,10 @@ def _node_start_for(project_root: Path, root: Path, package: dict[str, Any]) -> 
     rel = project_root.relative_to(root).as_posix() if project_root != root else "."
     cd = f"cd {rel} && " if rel != "." else ""
     scripts = package.get("scripts", {}) if isinstance(package, dict) else {}
+    runner = "bun" if _node_uses_bun(project_root, package) else "npm"
     for key in ("start", "dev", "serve"):
         if key in scripts:
-            return f"{cd}npm run {key}" if key != "start" else f"{cd}npm start"
+            return f"{cd}{runner} run {key}" if key != "start" else f"{cd}{runner} start"
     for name in ("index.js", "server.js", "main.js", "src/index.js", "build/index.js", "dist/index.js"):
         if (project_root / name).exists():
             return f"{cd}node {name}"
@@ -1087,11 +1364,30 @@ def _node_framework(project_root: Path, package: dict[str, Any]) -> str | None:
     deps.update(package.get("dependencies", {}) if isinstance(package.get("dependencies"), dict) else {})
     deps.update(package.get("devDependencies", {}) if isinstance(package.get("devDependencies"), dict) else {})
     text = _sample_text(project_root).lower()
+    if _node_uses_bun(project_root, package):
+        return "Bun"
     if any(name in deps for name in ("openai", "@langchain/openai", "langchain")) or "chat/completions" in text or "openai" in text:
         return "OpenAI-compatible CLI"
     if "anthropic" in deps or "anthropic" in text:
         return "Anthropic-compatible CLI"
     return None
+
+
+def _node_image(project_root: Path, package: dict[str, Any]) -> str:
+    return image_reserve.BUN_1 if _node_uses_bun(project_root, package) else image_reserve.NODE_22
+
+
+def _node_uses_bun(project_root: Path, package: dict[str, Any] | None = None) -> bool:
+    package = package or {}
+    package_manager = str(package.get("packageManager") or "").lower()
+    scripts = package.get("scripts", {}) if isinstance(package.get("scripts"), dict) else {}
+    return (
+        (project_root / "bun.lock").exists()
+        or (project_root / "bun.lockb").exists()
+        or (project_root / ".bun-version").exists()
+        or package_manager.startswith("bun@")
+        or any("bun " in str(command).lower() for command in scripts.values())
+    )
 
 
 def _node_is_mcp_project(project_root: Path, package: dict[str, Any]) -> bool:
@@ -1131,8 +1427,7 @@ def _is_go_main(path: Path) -> bool:
     return re.search(r"(?m)^\s*package\s+main\s*$", text) is not None and re.search(r"\bfunc\s+main\s*\(", text) is not None
 
 
-def _go_cli_candidates(rel_dir: str, package_ref: str, binary: str, commands: list[str], module_text: str, project_text: str, confidence: float, reason: str) -> list[AdapterCandidate]:
-    install = [*commands, f"go build -o {binary} {package_ref}"]
+def _go_cli_candidates(rel_dir: str, binary: str, install: list[str], module_text: str, project_text: str, confidence: float, reason: str) -> list[AdapterCandidate]:
     starts = _generic_cli_starts(binary, project_text)
     candidates = []
     for idx, start in enumerate(starts):
@@ -1146,11 +1441,63 @@ def _go_cli_candidates(rel_dir: str, package_ref: str, binary: str, commands: li
                 image=_go_image(module_text),
                 install=install,
                 start=start,
-                confidence=confidence if idx == 0 else min(0.93, confidence + 0.03),
+                confidence=_go_start_confidence(confidence, start),
                 reason=reason,
             )
         )
     return candidates
+
+
+def _go_mcp_candidate(rel_dir: str, binary: str, install: list[str], module_text: str, project_text: str, confidence: float, reason: str) -> AdapterCandidate:
+    return AdapterCandidate(
+        name=f"go-mcp:{rel_dir}",
+        kind="plan_go",
+        language="Go",
+        framework="MCP",
+        protocol="mcp",
+        image=_go_image(module_text),
+        install=install,
+        start=binary,
+        confidence=confidence,
+        reason=reason,
+    )
+
+
+def _go_entry_commands(root: Path, module_root: Path, package_ref: str, binary: str) -> list[str]:
+    rel = module_root.relative_to(root).as_posix() if module_root != root else "."
+    commands = _go_install_commands_for(module_root)
+    commands.append(f"go build -o {binary} {package_ref}")
+    if rel == ".":
+        return commands
+    return [f"cd {rel} && {command}" for command in commands]
+
+
+def _nearest_go_module(start: Path, root: Path) -> Path:
+    current = start
+    while current != root and current.parent != current:
+        if (current / "go.mod").exists():
+            return current
+        current = current.parent
+    return root
+
+
+def _go_main_looks_mcp(project_root: Path, text: str) -> bool:
+    lowered = text.lower()
+    if "modelcontextprotocol" in lowered or "github.com/mark3labs/mcp-go" in lowered or "go-sdk/mcp" in lowered:
+        return True
+    for path in sorted(project_root.rglob("*.go"))[:30]:
+        content = _read_text(path).lower()
+        if "mcp.newserver" in content or "server.stdio" in content or "stdio" in content and "mcp" in content:
+            return True
+    return False
+
+
+def _go_start_confidence(confidence: float, start: str) -> float:
+    if _uses_chat_subcommand(start):
+        return min(0.93, confidence + 0.03)
+    if 'printf "%s\\n" "$SANDBOX_CLI_INPUT"' in start:
+        return max(0.1, confidence - 0.02)
+    return confidence
 
 
 def _go_cli_start(binary: str) -> str:
@@ -1161,6 +1508,11 @@ def _go_cli_start(binary: str) -> str:
 
 
 def _go_image(module_text: str) -> str:
+    match = re.search(r"(?m)^\s*go\s+(\d+)\.(\d+)(?:\.\d+)?\s*$", module_text)
+    if match:
+        major, minor = int(match.group(1)), int(match.group(2))
+        if (major, minor) >= (1, 25):
+            return image_reserve.GO_125
     return image_reserve.GO_124
 
 
@@ -1192,11 +1544,15 @@ def _cargo_package_name(manifest: str) -> str | None:
     return None
 
 
-def _generic_cli_starts(base_command: str, text: str) -> list[str]:
-    verbs = _chat_verbs_in_text(text)
-    starts = [f'if [ -n "${{SANDBOX_CLI_INPUT:-}}" ]; then {base_command} "$SANDBOX_CLI_INPUT"; else {base_command} --help || {base_command} -h || {base_command}; fi']
+def _generic_cli_starts(base_command: str, text: str, global_options: str = "", extra_verbs: list[str] | None = None) -> list[str]:
+    verbs = _unique([*(extra_verbs or []), *_chat_verbs_in_text(text)])
+    command = " ".join(part for part in (base_command, global_options.strip()) if part).strip()
+    starts = [
+        f'if [ -n "${{SANDBOX_CLI_INPUT:-}}" ]; then {command} "$SANDBOX_CLI_INPUT"; else {command} --help || {command} -h || {command}; fi',
+        f'if [ -n "${{SANDBOX_CLI_INPUT:-}}" ]; then printf "%s\\n" "$SANDBOX_CLI_INPUT" | {command}; else {command} --help || {command} -h || {command}; fi',
+    ]
     for verb in verbs:
-        starts.append(f'{base_command} {verb} "$SANDBOX_CLI_INPUT"')
+        starts.append(f'{command} {verb} "$SANDBOX_CLI_INPUT"')
     return _unique(starts)
 
 
@@ -1206,17 +1562,16 @@ def _chat_verbs_in_text(text: str) -> list[str]:
         r"\.command\(\s*['\"](?P<verb>ask|chat|prompt|query|generate|complete|completion|send|message)(?:\s|<|$)",
         r"\b(?:command|subcommand|Command::new|@app\.command)\s*\(?\s*['\"](?P<verb2>ask|chat|prompt|query|generate|complete|completion|send|message)",
         r"\b(?P<verb3>ask|chat|prompt|query|generate|complete|completion|send|message)\s+<[^>]+>",
+        r"\.command\(\s*['\"](?P<verb4>say)(?:\s|<|$)",
+        r"\b(?:command|subcommand|Command::new|@app\.command)\s*\(?\s*['\"](?P<verb5>say)",
+        r"\b(?P<verb6>say)\s+<[^>]+>",
+        r"\b(?:Commands|Subcommand)::(?P<verb8>Ask|Chat|Prompt|Query|Generate|Complete|Completion|Send|Message|Say)\b",
     ]
     for pattern in patterns:
         for match in re.finditer(pattern, text, re.I):
             verb = next((value for value in match.groupdict().values() if value), "")
             if verb and verb.lower() not in found:
                 found.append(verb.lower())
-    lowered = text.lower()
-    if not found and any(token in lowered for token in ("openai", "anthropic", "chat/completions", "llm", "api_key", "api key")):
-        for verb in CHAT_COMMANDS[:4]:
-            if re.search(rf"\b{verb}\b", lowered):
-                found.append(verb)
     return found[:6]
 
 
@@ -1228,6 +1583,11 @@ def _is_chat_word(value: str) -> bool:
 def _looks_like_oneshot_command(command: str) -> bool:
     lowered = command.lower()
     return any(re.search(rf"\b{verb}\b", lowered) for verb in CHAT_COMMANDS) and "interactive" not in lowered
+
+
+def _uses_chat_subcommand(command: str) -> bool:
+    lowered = command.lower()
+    return any(re.search(rf"\b{re.escape(verb)}\s+\"\$sandbox_cli_input\"", lowered) for verb in CHAT_COMMANDS)
 
 
 def _is_interactive_start(command: str) -> bool:
@@ -1299,13 +1659,29 @@ def _python_framework(project_root: Path) -> str | None:
     return None
 
 
+def _python_runtime_framework(project_root: Path, start: str | None) -> str | None:
+    framework = _python_framework(project_root)
+    text = _sample_text(project_root)
+    if start and _python_looks_like_tui_or_repo_orchestrator(project_root, _python_start_module_from_command(start), text):
+        return "Repository Terminal UI" if "git repository" in text.lower() or "ssh key" in text.lower() else "Terminal UI"
+    return framework
+
+
+def _python_start_module_from_command(start: str) -> str:
+    match = re.search(r"\bpython\s+([A-Za-z0-9_./-]+\.py)\b", start)
+    if match:
+        return match.group(1)
+    parts = start.split()
+    return parts[-1] if parts else ""
+
+
 def _python_image(project_root: Path) -> str:
     return image_reserve.PYTHON_312
 
 
 def _python_import_extras(project_root: Path) -> list[str]:
     text = _sample_text(project_root)
-    declared = "\n".join(_read_text(project_root / name) for name in ("pyproject.toml", "requirements.txt"))
+    declared = "\n".join(_read_text(project_root / name) for name in ("pyproject.toml", "requirements.txt")).lower()
     mapping = {
         "langgraph": "langgraph",
         "langchain": "langchain",
@@ -1313,12 +1689,33 @@ def _python_import_extras(project_root: Path) -> list[str]:
         "langchain_anthropic": "langchain-anthropic",
         "langchain_community": "langchain-community",
         "crewai_tools": "crewai-tools",
+        "click": "click",
+        "typer": "typer",
+        "rich": "rich",
+        "yaml": "PyYAML",
+        "dotenv": "python-dotenv",
+        "requests": "requests",
+        "httpx": "httpx",
+        "fastapi": "fastapi",
+        "uvicorn": "uvicorn",
+        "flask": "flask",
+        "pydantic_settings": "pydantic-settings",
     }
     extras = []
     for module, package in mapping.items():
-        if re.search(rf"\b(import|from)\s+{re.escape(module)}\b", text) and package not in declared:
+        if re.search(rf"\b(import|from)\s+{re.escape(module)}\b", text) and package.lower() not in declared:
             extras.append(package)
+    if _uses_legacy_openai_api(text) and not _uses_modern_openai_client(text) and not re.search(r"openai\s*(?:[<~]=?|==)\s*0|openai\s*<\s*1", declared, re.I):
+        extras.append("openai<1")
     return extras
+
+
+def _uses_legacy_openai_api(text: str) -> bool:
+    return any(pattern in text for pattern in ("openai.ChatCompletion.create", "openai.Completion.create", "openai.Image.create", "openai.Audio."))
+
+
+def _uses_modern_openai_client(text: str) -> bool:
+    return re.search(r"from\s+openai\s+import\s+(?:AsyncOpenAI|OpenAI)\b|\b(?:AsyncOpenAI|OpenAI)\s*\(", text) is not None
 
 
 def _project_scripts(project_root: Path) -> dict[str, str]:
@@ -1360,9 +1757,10 @@ def _dedupe(candidates: list[AdapterCandidate]) -> list[AdapterCandidate]:
 
 def _candidate_score(candidate: AdapterCandidate) -> tuple[float, float, float]:
     start = candidate.start or ""
+    protocol_fit = 1.0 if candidate.protocol in {"http", "mcp", "browser"} else 0.0
     oneshot = 1.0 if "$SANDBOX_CLI_INPUT" in start or "${SANDBOX_CLI_INPUT" in start else 0.0
     noninteractive = 0.0 if _is_interactive_start(start) else 1.0
-    return (oneshot, noninteractive, candidate.confidence)
+    return (protocol_fit, oneshot, noninteractive, candidate.confidence)
 
 
 def _clean_command(value: Any) -> str:

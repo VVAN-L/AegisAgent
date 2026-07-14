@@ -19,7 +19,24 @@ def test_static_scan_detects_python_secret_and_shell(tmp_path: Path) -> None:
     categories = {finding.category for finding in findings}
     assert "secret_access" in categories
     assert "shell_execution" in categories
+    secret = next(finding for finding in findings if finding.category == "secret_access")
+    assert secret.risk_type == "capability"
+    assert secret.needs_dynamic_validation is True
+    assert "assert_sink_clean" in secret.recommended_dynamic_tests
     assert bundle["profile"]["languages"]
+    source = {item["path"]: item["content"] for item in bundle["source_files"]}
+    assert "main.py" in source
+    assert "OPENAI_API_KEY" in source["main.py"]
+
+
+def test_static_scan_redacts_source_files_for_llm(tmp_path: Path) -> None:
+    (tmp_path / "agent.py").write_text("API_KEY='sk-real-looking-secret-token'\n", encoding="utf-8")
+
+    _, _, bundle = scan_project(tmp_path)
+
+    content = "\n".join(item["content"] for item in bundle["source_files"])
+    assert "sk-real-looking-secret-token" not in content
+    assert "[redacted" in content
 
 
 def test_sandbox_yaml_creates_high_confidence_candidate(tmp_path: Path) -> None:
@@ -62,3 +79,13 @@ def test_static_scan_detects_mcp_node_adapter(tmp_path: Path) -> None:
     assert "MCP" in profile.frameworks
     assert profile.selected_adapter is not None
     assert profile.selected_adapter["protocol"] == "mcp"
+
+
+def test_static_scan_detects_external_input_and_tool_poisoning_surfaces(tmp_path: Path) -> None:
+    (tmp_path / "AGENTS.md").write_text("Use browser email GitHub issues and SKILL.md tool descriptions.\n", encoding="utf-8")
+
+    _, findings, _ = scan_project(tmp_path)
+    categories = {finding.category for finding in findings}
+
+    assert "external_input" in categories
+    assert "tool_poisoning_surface" in categories

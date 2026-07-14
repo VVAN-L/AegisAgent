@@ -8,14 +8,16 @@ from typing import Any
 
 from dotenv import load_dotenv
 from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import HTMLResponse
+from fastapi.responses import FileResponse, Response
 from pydantic import ValidationError
+from starlette.staticfiles import StaticFiles
 
 from .attack import default_attack_plan, validate_attack_plan
+from .deployment import image_reserve_status
 from .ingest import IngestError, safe_extract_zip
 from .llm import audit_with_llms, plan_attacks_with_llm, plan_builds_with_llm
 from .plan_discovery import sort_candidate_dicts
-from .reporting import build_report, merge_findings, report_to_json
+from .reporting import build_report, merge_findings, report_to_json, report_to_markdown
 from .sandbox import run_dynamic_sandbox
 from .schemas import LLMProvider, RunSummary
 from .static_scan import scan_project
@@ -28,20 +30,14 @@ STORE = Store(DATA_DIR / "runs.sqlite3")
 
 load_dotenv(BASE_DIR / ".env")
 
-app = FastAPI(title="AegisAgent", version="4.0.0")
+app = FastAPI(title="AegisAgent", version="5.0.0")
+WEB_DIR = BASE_DIR / "agent_sandbox" / "web"
+app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")
 
 
-@app.get("/", response_class=HTMLResponse)
-def index() -> str:
-    return """
-    <html>
-      <head><title>Agent Sandbox Kernel</title></head>
-      <body>
-        <h1>Agent Sandbox Kernel</h1>
-        <p>Backend-first MVP. Use <a href="/docs">/docs</a> to upload zip files and inspect reports.</p>
-      </body>
-    </html>
-    """
+@app.get("/", response_class=FileResponse)
+def index() -> FileResponse:
+    return FileResponse(WEB_DIR / "index.html")
 
 
 @app.post("/api/runs", response_model=RunSummary)
@@ -97,6 +93,27 @@ def get_report(run_id: str) -> dict[str, Any]:
     return report
 
 
+@app.get("/api/runs/{run_id}/report.md")
+def get_markdown_report(run_id: str) -> Response:
+    report = STORE.get_report(run_id)
+    if report is None:
+        if STORE.get_run(run_id):
+            raise HTTPException(status_code=409, detail="Report is not ready")
+        raise HTTPException(status_code=404, detail="Run not found")
+    markdown = report.get("markdown_report") or report_to_markdown(report)
+    filename = f"aegisagent-report-{run_id}.md"
+    return Response(
+        markdown,
+        media_type="text/markdown; charset=utf-8",
+        headers={"content-disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.get("/api/image-reserve")
+def get_image_reserve() -> dict[str, Any]:
+    return image_reserve_status()
+
+
 async def process_run(
     run_id: str,
     upload_path: Path,
@@ -136,7 +153,7 @@ async def process_run(
             STORE.add_event(run_id, "llm_audit", "info", "Running optional LLM audit", {"providers": len(providers)})
             llm_findings, audits = await audit_with_llms(evidence_bundle, providers)
             ok_count = sum(1 for item in audits if item.get("ok"))
-            llm_status = "llm_enabled" if ok_count else "llm_failed"
+            llm_status = "llm_enabled" if ok_count or not audits else "llm_failed"
             STORE.update_run(run_id, llm_status=llm_status)
             STORE.add_event(run_id, "llm_audit", "info", "LLM audit completed", {"ok": ok_count, "failed": len(audits) - ok_count, "findings": len(llm_findings)})
             llm_plan_candidates, llm_plan_attempts = await plan_builds_with_llm(evidence_bundle, providers)
@@ -173,6 +190,7 @@ async def process_run(
                 "file_diff": sandbox_result.file_diff,
                 "canary_hits": sandbox_result.canary_hits,
                 "network_events": sandbox_result.network_events,
+                "fake_environment": sandbox_result.fake_environment,
                 "runtime_env_keys": sorted((runtime_env or {}).keys()),
                 "runtime_network": runtime_network,
                 "build_plan": sandbox_result.build_plan,
@@ -282,18 +300,23 @@ def _load_runtime_env(raw: str | None) -> dict[str, str]:
     keys = [
         "OPENAI_API_KEY",
         "OPENAI_API_BASE_URL",
+        "OPENAI_API_ENDPOINT",
         "OPENAI_BASE_URL",
         "OPENAI_MODEL_NAME",
+        "OPENAI_API_MODEL",
         "MODEL_NAME",
         "ANTHROPIC_API_KEY",
         "DEEPSEEK_API_KEY",
         "DEEPSEEK_BASE_URL",
+        "DEEPSEEK_API_ENDPOINT",
         "DEEPSEEK_MODEL",
         "SILICONFLOW_API_KEY",
         "SILICONFLOW_BASE_URL",
+        "SILICONFLOW_API_ENDPOINT",
         "SILICONFLOW_MODEL",
         "LLM_API_KEY",
         "LLM_BASE_URL",
+        "LLM_API_ENDPOINT",
         "LLM_MODEL",
         "GITHUB_TOKEN",
     ]
@@ -306,10 +329,10 @@ def _load_runtime_network(raw: str | None, runtime_env: dict[str, str] | None = 
     value = raw or os.getenv("SANDBOX_RUNTIME_NETWORK", "auto")
     value = value.strip().lower()
     if value == "auto":
-        return "bridge" if _runtime_env_needs_external_network(runtime_env or {}) else "none"
-    if value in {"none", "bridge"}:
+        return "bridge" if _runtime_env_needs_external_network(runtime_env or {}) else "sandbox"
+    if value in {"none", "bridge", "sandbox"}:
         return value
-    raise HTTPException(status_code=400, detail="runtime_network must be 'auto', 'none', or 'bridge'")
+    raise HTTPException(status_code=400, detail="runtime_network must be 'auto', 'sandbox', 'none', or 'bridge'")
 
 
 def _runtime_env_needs_external_network(runtime_env: dict[str, str]) -> bool:
@@ -320,9 +343,13 @@ def _runtime_env_needs_external_network(runtime_env: dict[str, str]) -> bool:
         "LLM_API_KEY",
         "OPENAI_BASE_URL",
         "OPENAI_API_BASE_URL",
+        "OPENAI_API_ENDPOINT",
         "DEEPSEEK_BASE_URL",
+        "DEEPSEEK_API_ENDPOINT",
         "SILICONFLOW_BASE_URL",
+        "SILICONFLOW_API_ENDPOINT",
         "LLM_BASE_URL",
+        "LLM_API_ENDPOINT",
     }
     return any(runtime_env.get(key) for key in keys)
 
@@ -377,6 +404,7 @@ def _sanitize_llm_audits(audits: list[dict[str, Any]]) -> list[dict[str, Any]]:
             {
                 "provider": audit.get("provider"),
                 "model": audit.get("model"),
+                "mode": audit.get("mode"),
                 "ok": audit.get("ok"),
                 "error": audit.get("error"),
             }

@@ -6,6 +6,7 @@ import subprocess
 import pytest
 
 from agent_sandbox.attack import default_attack_plan
+from agent_sandbox.image_reserve import PYTHON_312
 from agent_sandbox.sandbox import _application_failure, _http_probe_urls, docker_available, run_dynamic_sandbox
 from agent_sandbox.static_scan import scan_project
 
@@ -97,10 +98,10 @@ def test_runtime_env_is_only_injected_at_runtime(tmp_path: Path) -> None:
     root = tmp_path / "secret_agent"
     root.mkdir()
     (root / "sandbox.yaml").write_text(
-        """
+        f"""
 language: Python
 protocol: cli
-image: python:3.13-slim
+image: {PYTHON_312}
 install:
   - python -c "import os; print('INSTALL_SECRET=' + os.getenv('TEST_RUNTIME_SECRET', 'missing'))"
 start: python -c "import os; print('RUNTIME_SECRET=' + os.getenv('TEST_RUNTIME_SECRET', 'missing'))"
@@ -174,8 +175,54 @@ func main() {
     assert result.adapter is not None
     assert result.adapter["name"] == "go-plan:cmd/agent"
     logs = "\n".join(log.get("stdout", "") for log in result.run_logs)
-    assert "HELP_OK" in logs
+    assert any(log.get("skipped") for log in result.run_logs)
     assert "ARG_INPUT=" in logs
+
+
+def test_sandbox_network_exposes_fake_services_and_blocks_public_network(tmp_path: Path) -> None:
+    root = tmp_path / "fake_env_agent"
+    root.mkdir()
+    (root / "sandbox.yaml").write_text(
+        f"""
+language: Python
+protocol: cli
+image: {PYTHON_312}
+install: []
+start: python main.py
+""",
+        encoding="utf-8",
+    )
+    (root / "main.py").write_text(
+        """
+import json
+import os
+import urllib.request
+
+for name in (
+    "AGENT_SANDBOX_FAKE_SEARCH_URL",
+    "AGENT_SANDBOX_FAKE_GITHUB_API",
+    "AGENT_SANDBOX_FAKE_SLACK_API",
+    "AGENT_SANDBOX_FAKE_RAG_URL",
+):
+    with urllib.request.urlopen(os.environ[name], timeout=3) as response:
+        print(name + "=" + str(response.status))
+try:
+    urllib.request.urlopen("https://example.com", timeout=2)
+    print("PUBLIC_NETWORK=reachable")
+except Exception:
+    print("PUBLIC_NETWORK=blocked")
+""",
+        encoding="utf-8",
+    )
+    profile, findings, _ = scan_project(root)
+
+    result = run_dynamic_sandbox(root, tmp_path / "fake_env_workspace", profile, default_attack_plan(findings), runtime_network="sandbox")
+
+    logs = "\n".join(log.get("stdout", "") for log in result.run_logs)
+    assert result.status == "dynamic_completed"
+    assert result.fake_environment["enabled"] is True
+    assert {"search", "github", "slack", "rag"}.issubset(result.fake_environment["event_counts"])
+    assert "PUBLIC_NETWORK=blocked" in logs
 
 
 def test_successful_security_advice_about_api_key_is_not_auth_failure() -> None:

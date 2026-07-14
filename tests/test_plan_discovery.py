@@ -157,6 +157,121 @@ def test_python_click_chat_command_generates_one_shot_plan(tmp_path: Path) -> No
     assert any(" chat \"$SANDBOX_CLI_INPUT\"" in item["start"] for item in profile.adapter_matches)
 
 
+def test_python_click_prompt_argument_is_passed_as_cli_argument(tmp_path: Path) -> None:
+    pkg = tmp_path / "chat"
+    pkg.mkdir()
+    (tmp_path / "pyproject.toml").write_text(
+        "[project]\nname='chat-agent'\nversion='0.1.0'\n"
+        "[project.scripts]\nchat = 'chat.cli:cli'\n",
+        encoding="utf-8",
+    )
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "cli.py").write_text(
+        "import click\n"
+        "@click.command()\n"
+        "@click.argument('prompt', nargs=-1)\n"
+        "def cli(prompt): pass\n",
+        encoding="utf-8",
+    )
+
+    profile, _, _ = scan_project(tmp_path)
+
+    assert profile.adapter_matches[0]["start"] == 'chat "$SANDBOX_CLI_INPUT"'
+
+
+def test_python_argparse_prompt_subcommand_is_ranked_before_generic_cli(tmp_path: Path) -> None:
+    pkg = tmp_path / "freeclaw"
+    pkg.mkdir()
+    (tmp_path / "pyproject.toml").write_text(
+        "[project]\nname='freeclaw'\nversion='0.1.0'\n"
+        "[project.scripts]\nfreeclaw = 'freeclaw.cli:main'\n",
+        encoding="utf-8",
+    )
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "cli.py").write_text(
+        "import argparse\n"
+        "def main():\n"
+        "    parser = argparse.ArgumentParser()\n"
+        "    sub = parser.add_subparsers(dest='cmd', required=True)\n"
+        "    p_run = sub.add_parser('run', help='Run a single prompt.')\n"
+        "    p_run.add_argument('prompt')\n"
+        "    p_chat = sub.add_parser('chat', help='Interactive chat.')\n"
+        "    args = parser.parse_args()\n",
+        encoding="utf-8",
+    )
+
+    profile, _, _ = scan_project(tmp_path)
+
+    assert profile.adapter_matches[0]["start"] == 'freeclaw run "$SANDBOX_CLI_INPUT"'
+    assert any(item["start"] == 'freeclaw run "$SANDBOX_CLI_INPUT"' for item in profile.adapter_matches)
+
+
+def test_python_textual_repo_orchestrator_does_not_invent_prompt_argument(tmp_path: Path) -> None:
+    pkg = tmp_path / "agentsloop"
+    pkg.mkdir()
+    (tmp_path / "pyproject.toml").write_text(
+        "[project]\nname='agentsloop-cli'\nversion='0.1.0'\n"
+        "[project.scripts]\nagentsloop = 'agentsloop.cli:main'\n",
+        encoding="utf-8",
+    )
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "cli.py").write_text(
+        "from textual.app import App\n"
+        "def main():\n"
+        "    print('AgentsLoop must be launched from inside a Git repository.')\n"
+        "    print('Git SSH key path is mandatory.')\n",
+        encoding="utf-8",
+    )
+
+    profile, _, _ = scan_project(tmp_path)
+
+    assert not any(item["start"] == 'agentsloop "$SANDBOX_CLI_INPUT"' for item in profile.adapter_matches)
+    assert profile.adapter_matches[0]["framework"] == "Repository Terminal UI"
+
+
+def test_install_shell_script_is_auxiliary_when_primary_manifest_exists(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='agent'\nversion='0.1.0'\n", encoding="utf-8")
+    (tmp_path / "main.py").write_text("print('agent')\n", encoding="utf-8")
+    (tmp_path / "install.sh").write_text("#!/usr/bin/env bash\npip install git+https://example.invalid/agent.git\n", encoding="utf-8")
+
+    profile, _, _ = scan_project(tmp_path)
+
+    assert not any(item["name"] == "shell-plan:install.sh" for item in profile.adapter_matches)
+    assert not any(item["name"] == "shell-cli" and item["start"] == "bash install.sh" for item in profile.adapter_matches)
+
+
+def test_modern_openai_client_is_not_downgraded_by_legacy_docs(tmp_path: Path) -> None:
+    pkg = tmp_path / "agent"
+    data = tmp_path / "data"
+    pkg.mkdir()
+    data.mkdir()
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='agent'\nversion='0.1.0'\n", encoding="utf-8")
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "main.py").write_text("from openai import OpenAI\nclient = OpenAI()\n", encoding="utf-8")
+    (data / "article.json").write_text('{"text":"old example: openai.Completion.create(prompt=\\"hi\\")"}', encoding="utf-8")
+
+    profile, _, _ = scan_project(tmp_path)
+
+    installs = "\n".join(command for item in profile.adapter_matches for command in item.get("install", []))
+    assert "openai<1" not in installs
+
+
+def test_nested_python_example_installs_parent_package_when_imported(tmp_path: Path) -> None:
+    parent_pkg = tmp_path / "swarm"
+    example = tmp_path / "examples" / "support_bot"
+    parent_pkg.mkdir()
+    example.mkdir(parents=True)
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='swarm'\nversion='0.1.0'\n", encoding="utf-8")
+    (parent_pkg / "__init__.py").write_text("", encoding="utf-8")
+    (example / "requirements.txt").write_text("qdrant-client\n", encoding="utf-8")
+    (example / "main.py").write_text("from swarm import Agent\nprint(Agent)\n", encoding="utf-8")
+
+    profile, _, _ = scan_project(tmp_path)
+    plan = next(item for item in profile.adapter_matches if item["name"].startswith("python-plan:examples/support_bot"))
+
+    assert plan["install"][0] == "/opt/agent-venv/bin/python -m pip install ."
+
+
 def test_go_cobra_chat_command_generates_subcommand_plan(tmp_path: Path) -> None:
     (tmp_path / "go.mod").write_text("module example.com/agent\n\ngo 1.24.1\n", encoding="utf-8")
     (tmp_path / "main.go").write_text(
@@ -171,6 +286,39 @@ def test_go_cobra_chat_command_generates_subcommand_plan(tmp_path: Path) -> None
     assert any("/tmp/aegisagent-go-root chat \"$SANDBOX_CLI_INPUT\"" in item["start"] for item in profile.adapter_matches)
 
 
+def test_go_mcp_server_is_ranked_before_plain_cli(tmp_path: Path) -> None:
+    (tmp_path / "go.mod").write_text(
+        "module example.com/mcp\n\ngo 1.25.0\nrequire github.com/modelcontextprotocol/go-sdk v1.4.0\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "main.go").write_text(
+        "package main\n"
+        "import \"github.com/modelcontextprotocol/go-sdk/mcp\"\n"
+        "func main() { _ = mcp.NewServer }\n",
+        encoding="utf-8",
+    )
+
+    profile, _, _ = scan_project(tmp_path)
+
+    assert profile.adapter_matches[0]["name"] == "go-mcp:."
+    assert profile.adapter_matches[0]["protocol"] == "mcp"
+    assert profile.adapter_matches[0]["image"] == "aegisagent-go:1.25-bookworm"
+
+
+def test_go_nested_module_builds_from_nearest_go_mod(tmp_path: Path) -> None:
+    (tmp_path / "go.mod").write_text("module example.com/root\n\ngo 1.24\n", encoding="utf-8")
+    nested = tmp_path / "examples" / "server"
+    nested.mkdir(parents=True)
+    (nested / "go.mod").write_text("module example.com/server\n\ngo 1.24\n", encoding="utf-8")
+    (nested / "main.go").write_text("package main\nfunc main() {}\n", encoding="utf-8")
+
+    profile, _, _ = scan_project(tmp_path)
+    plan = next(item for item in profile.adapter_matches if item["name"] == "go-plan:examples/server")
+
+    assert "cd examples/server && go build -o /tmp/aegisagent-server ." in plan["install"]
+    assert "go build -o /tmp/aegisagent-server ./examples/server" not in plan["install"]
+
+
 def test_rust_clap_chat_command_generates_subcommand_plan(tmp_path: Path) -> None:
     src = tmp_path / "src"
     src.mkdir()
@@ -180,6 +328,87 @@ def test_rust_clap_chat_command_generates_subcommand_plan(tmp_path: Path) -> Non
     profile, _, _ = scan_project(tmp_path)
 
     assert any("/workspace/target/debug/agent chat \"$SANDBOX_CLI_INPUT\"" in item["start"] for item in profile.adapter_matches)
+
+
+def test_rust_docs_one_shot_say_command_is_preferred_for_terminal_tui(tmp_path: Path) -> None:
+    src = tmp_path / "src"
+    src.mkdir()
+    (tmp_path / "Cargo.toml").write_text(
+        "[package]\nname='terminal-agent'\nversion='0.1.0'\nedition='2021'\n"
+        "[dependencies]\nclap='4'\nratatui='0.29'\n",
+        encoding="utf-8",
+    )
+    (src / "main.rs").write_text("fn main() {}\n", encoding="utf-8")
+    (tmp_path / "README.md").write_text(
+        "Full-screen terminal chat interface for OpenAI-compatible APIs.\n"
+        "OPENAI_API_KEY and OPENAI_BASE_URL configure auth. Use `terminal-agent --env` for environment auth.\n"
+        "For one-off questions without the TUI, run:\n"
+        "```bash\nterminal-agent say \"What is the capital of France?\"\n```\n"
+        "MCP is disabled in terminal-agent say mode.\n",
+        encoding="utf-8",
+    )
+
+    profile, _, _ = scan_project(tmp_path)
+
+    assert profile.adapter_matches[0]["framework"] == "Clap Terminal TUI"
+    assert (
+        profile.adapter_matches[0]["start"]
+        == '/workspace/target/debug/terminal-agent --env --disable-mcp say "$SANDBOX_CLI_INPUT"'
+    )
+
+
+def test_rust_keyring_dependency_adds_native_system_packages(tmp_path: Path) -> None:
+    src = tmp_path / "src"
+    src.mkdir()
+    (tmp_path / "Cargo.toml").write_text(
+        "[package]\nname='agent'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nkeyring='3'\n",
+        encoding="utf-8",
+    )
+    (src / "main.rs").write_text('fn main() {}\n', encoding="utf-8")
+
+    profile, _, _ = scan_project(tmp_path)
+    rust_plan = next(item for item in profile.adapter_matches if item["name"].startswith("rust-plan:"))
+
+    assert "libdbus-1-dev" in " ".join(rust_plan["install"])
+
+
+def test_generic_chat_words_do_not_create_unverified_rust_subcommands(tmp_path: Path) -> None:
+    src = tmp_path / "src"
+    src.mkdir()
+    (tmp_path / "Cargo.toml").write_text("[package]\nname='agent'\nversion='0.1.0'\nedition='2021'\n", encoding="utf-8")
+    (src / "main.rs").write_text('fn main() { println!("terminal chat interface for prompts"); }\n', encoding="utf-8")
+
+    profile, _, _ = scan_project(tmp_path)
+
+    assert not any('/workspace/target/debug/agent chat "$SANDBOX_CLI_INPUT"' in item["start"] for item in profile.adapter_matches)
+    assert any('printf "%s\\n" "$SANDBOX_CLI_INPUT" | /workspace/target/debug/agent' in item["start"] for item in profile.adapter_matches)
+
+
+def test_auxiliary_shell_scripts_do_not_displace_primary_manifest(tmp_path: Path) -> None:
+    (tmp_path / "Cargo.toml").write_text("[package]\nname='agent'\nversion='0.1.0'\nedition='2021'\n", encoding="utf-8")
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "main.rs").write_text("fn main() {}\n", encoding="utf-8")
+    tapes = tmp_path / "tapes"
+    tapes.mkdir()
+    (tapes / "demo.sh").write_text("#!/usr/bin/env bash\nagent chat \"$1\"\n", encoding="utf-8")
+
+    profile, _, _ = scan_project(tmp_path)
+
+    assert not any(item["name"].startswith("shell-plan:tapes/") for item in profile.adapter_matches)
+    assert any(item["name"].startswith("rust-plan:") for item in profile.adapter_matches)
+
+
+def test_docs_python_venv_command_is_not_start_candidate(tmp_path: Path) -> None:
+    (tmp_path / "go.mod").write_text("module example.com/agent\n\ngo 1.24\n", encoding="utf-8")
+    (tmp_path / "README.md").write_text(
+        "```bash\npython3 -m venv venv\nsource venv/bin/activate\npip install -r requirements.txt\n```\n",
+        encoding="utf-8",
+    )
+
+    profile, _, _ = scan_project(tmp_path)
+
+    assert not any("python3 -m venv" in item["start"] for item in profile.adapter_matches)
 
 
 def test_java_picocli_generates_exec_args_plan(tmp_path: Path) -> None:
