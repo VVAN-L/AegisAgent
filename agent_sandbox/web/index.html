@@ -93,6 +93,12 @@
                 </label>
               </div>
 
+              <fieldset class="checks">
+                <legend>Docker 镜像保留策略</legend>
+                <label><input type="checkbox" id="delete-build-image" checked /> 测试结束后删除一级构建镜像</label>
+                <p class="hint">仅删除 <code>agent-sandbox-build:*</code>，不会删除 <code>aegisagent-*</code> 二级基础镜像。</p>
+              </fieldset>
+
               <button id="submit-run" class="primary-button" type="submit">开始测试</button>
             </form>
 

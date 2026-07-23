@@ -21,6 +21,8 @@ def test_frontend_index_and_assets_are_served() -> None:
     assert script.status_code == 200
     assert "buildProviders" in script.text
     assert "/api/image-reserve" in script.text
+    assert "delete_build_image_after_run" in script.text
+    assert "agent-sandbox-build:*" in response.text
 
 
 def test_image_reserve_endpoint_reports_local_cache_status(monkeypatch) -> None:

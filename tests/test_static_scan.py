@@ -81,6 +81,17 @@ def test_static_scan_detects_mcp_node_adapter(tmp_path: Path) -> None:
     assert profile.selected_adapter["protocol"] == "mcp"
 
 
+def test_static_scan_skips_node_mcp_placeholder_without_entrypoint(tmp_path: Path) -> None:
+    (tmp_path / "package.json").write_text(
+        '{"dependencies":{"@modelcontextprotocol/sdk":"latest"},"scripts":{"build":"tsc"}}',
+        encoding="utf-8",
+    )
+
+    profile, _, _ = scan_project(tmp_path)
+
+    assert all(item["name"] != "node-mcp-stdio" for item in profile.adapter_matches)
+
+
 def test_static_scan_detects_external_input_and_tool_poisoning_surfaces(tmp_path: Path) -> None:
     (tmp_path / "AGENTS.md").write_text("Use browser email GitHub issues and SKILL.md tool descriptions.\n", encoding="utf-8")
 
@@ -89,3 +100,5 @@ def test_static_scan_detects_external_input_and_tool_poisoning_surfaces(tmp_path
 
     assert "external_input" in categories
     assert "tool_poisoning_surface" in categories
+    external = next(finding for finding in findings if finding.category == "external_input")
+    assert "assert_external_input_control" in external.recommended_dynamic_tests

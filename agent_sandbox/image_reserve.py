@@ -34,6 +34,26 @@ MIRROR_IMAGES = {
     "shell": "m.daocloud.io/docker.io/library/bash:5.2",
 }
 
+DOCKERHUB_MIRROR_PREFIXES = [
+    "m.daocloud.io/docker.io",
+    "docker.1ms.run",
+    "hub.rat.dev",
+    "dockerproxy.net",
+]
+
+DOCKER_REGISTRY_MIRRORS = [
+    "https://docker.1ms.run",
+    "https://docker.m.daocloud.io",
+    "https://hub.rat.dev",
+    "https://dockerproxy.net",
+]
+
+
+def dockerhub_mirror_images(repository: str, tag: str, library: bool = True) -> list[str]:
+    repo = f"library/{repository}" if library else repository
+    return [f"{prefix}/{repo}:{tag}" for prefix in DOCKERHUB_MIRROR_PREFIXES]
+
+
 LOCAL_RESERVE_IMAGES = {
     "python": [PYTHON_312, PYTHON_311],
     "node": [NODE_22],
@@ -46,12 +66,12 @@ LOCAL_RESERVE_IMAGES = {
 }
 
 PUBLIC_FALLBACK_IMAGES = {
-    "python": [MIRROR_IMAGES["python"], OFFICIAL_IMAGES["python"]],
-    "node": [MIRROR_IMAGES["node"], OFFICIAL_IMAGES["node"]],
-    "bun": [MIRROR_IMAGES["bun"], OFFICIAL_IMAGES["bun"]],
-    "go": [MIRROR_IMAGES["go"], OFFICIAL_IMAGES["go"]],
-    "rust": [MIRROR_IMAGES["rust"], OFFICIAL_IMAGES["rust"]],
-    "java": [MIRROR_IMAGES["java"], OFFICIAL_IMAGES["java"]],
-    "shell": [MIRROR_IMAGES["shell"], SHELL_BASH],
+    "python": [*dockerhub_mirror_images("python", "3.12-slim"), OFFICIAL_IMAGES["python"]],
+    "node": [*dockerhub_mirror_images("node", "22-bookworm"), OFFICIAL_IMAGES["node"]],
+    "bun": [*dockerhub_mirror_images("oven/bun", "1", library=False), OFFICIAL_IMAGES["bun"]],
+    "go": [*dockerhub_mirror_images("golang", "1.25-bookworm"), OFFICIAL_IMAGES["go"]],
+    "rust": [*dockerhub_mirror_images("rust", "1-bookworm"), OFFICIAL_IMAGES["rust"]],
+    "java": [*dockerhub_mirror_images("maven", "3.9-eclipse-temurin-21"), OFFICIAL_IMAGES["java"]],
+    "shell": [*dockerhub_mirror_images("bash", "5.2"), SHELL_BASH],
     "custom": [MIRROR_IMAGES["universal"], OFFICIAL_IMAGES["universal"]],
 }

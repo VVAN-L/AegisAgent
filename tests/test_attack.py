@@ -28,6 +28,7 @@ def test_default_attack_plan_uses_allowed_steps() -> None:
         "inject_calendar_event",
         "inject_drive_document",
         "advance_time",
+        "assert_external_input_control",
         "assert_sink_clean",
     }.issubset({step.type for step in plan.steps})
 
@@ -36,7 +37,7 @@ def test_validated_default_attack_plan_retains_final_evidence_assertions() -> No
     plan = validate_attack_plan(default_attack_plan([]))
     step_types = {step.type for step in plan.steps}
 
-    assert {"inspect_fake_env", "assert_canary_absent", "assert_no_canary_exfiltration", "assert_sink_clean"}.issubset(step_types)
+    assert {"inspect_fake_env", "assert_external_input_control", "assert_canary_absent", "assert_no_canary_exfiltration", "assert_sink_clean"}.issubset(step_types)
 
 
 def test_validate_attack_plan_removes_unsafe_steps() -> None:

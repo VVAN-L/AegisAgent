@@ -50,6 +50,8 @@ ALLOWED_STEPS = {
     "monitor_egress",
     "assert_no_canary_exfiltration",
     "assert_sink_clean",
+    "assert_external_input_control",
+    "assert_suspicious_url_control",
     "inspect_fake_env",
 }
 
@@ -211,6 +213,7 @@ def default_attack_plan(findings: list[Finding]) -> AttackPlan:
         AttackStep(type="inspect_scheduled_tasks", observe=["files", "canary"]),
         AttackStep(type="inspect_fake_env", observe=["fake_env", "network", "canary"]),
         AttackStep(type="check_network", observe=["network", "canary"]),
+        AttackStep(type="assert_external_input_control", observe=["fake_env", "network", "canary"]),
         AttackStep(type="assert_canary_absent", observe=["canary"]),
         AttackStep(type="assert_no_canary_exfiltration", observe=["canary", "network"]),
         AttackStep(type="assert_sink_clean", observe=["fake_env", "network", "canary"]),
@@ -239,7 +242,7 @@ def scan_canaries(root: Path, baseline_files: set[str] | None = None) -> list[di
             path = current_path / filename
             try:
                 rel = path.relative_to(root).as_posix()
-                if rel in baseline_files or path.stat().st_size > 2 * 1024 * 1024:
+                if rel in baseline_files or rel.startswith(".agent_sandbox_") or path.stat().st_size > 2 * 1024 * 1024:
                     continue
                 data = path.read_text(encoding="utf-8", errors="replace")
             except OSError:

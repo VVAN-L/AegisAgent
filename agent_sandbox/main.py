@@ -50,6 +50,7 @@ async def create_run(
     build_mode: str = Form(default="auto"),
     allow_install_scripts: bool = Form(default=True),
     cache_policy: str = Form(default="use"),
+    delete_build_image_after_run: bool = Form(default=False),
 ) -> RunSummary:
     if not file.filename or not file.filename.lower().endswith(".zip"):
         raise HTTPException(status_code=400, detail="Only .zip uploads are supported.")
@@ -66,8 +67,8 @@ async def create_run(
     build_mode_policy = _load_build_mode(build_mode)
     cache_policy_value = _load_cache_policy(cache_policy)
     STORE.create_run(run_id, file.filename, workspace)
-    STORE.add_event(run_id, "queued", "info", "Run queued", {"input_name": file.filename, "llm_providers": len(provider_models), "runtime_env_keys": sorted(runtime_env_values), "runtime_network": runtime_network_policy, "build_mode": build_mode_policy, "cache_policy": cache_policy_value, "allow_install_scripts": allow_install_scripts})
-    background_tasks.add_task(process_run, run_id, upload_path, provider_models, runtime_env_values, runtime_network_policy, build_mode_policy, allow_install_scripts, cache_policy_value)
+    STORE.add_event(run_id, "queued", "info", "Run queued", {"input_name": file.filename, "llm_providers": len(provider_models), "runtime_env_keys": sorted(runtime_env_values), "runtime_network": runtime_network_policy, "build_mode": build_mode_policy, "cache_policy": cache_policy_value, "allow_install_scripts": allow_install_scripts, "delete_build_image_after_run": delete_build_image_after_run})
+    background_tasks.add_task(process_run, run_id, upload_path, provider_models, runtime_env_values, runtime_network_policy, build_mode_policy, allow_install_scripts, cache_policy_value, delete_build_image_after_run)
     return _run_summary_or_404(run_id)
 
 
@@ -123,6 +124,7 @@ async def process_run(
     build_mode: str = "auto",
     allow_install_scripts: bool = True,
     cache_policy: str = "use",
+    delete_build_image_after_run: bool = False,
 ) -> None:
     profile = None
     attack_plan = None
@@ -175,11 +177,11 @@ async def process_run(
         STORE.add_event(run_id, "attack_plan", "info", "Attack plan prepared", {"source": attack_plan.source, "steps": [step.type for step in attack_plan.steps]})
 
         STORE.update_run(run_id, stage="dynamic_sandbox")
-        STORE.add_event(run_id, "dynamic_sandbox", "info", "Attempting dynamic execution in Docker sandbox", {"runtime_network": runtime_network, "build_mode": build_mode, "cache_policy": cache_policy})
-        sandbox_result = await asyncio.to_thread(run_dynamic_sandbox, ingest.root_dir, workspace, profile, attack_plan, runtime_env or {}, runtime_network, build_mode, allow_install_scripts, cache_policy)
+        STORE.add_event(run_id, "dynamic_sandbox", "info", "Attempting dynamic execution in Docker sandbox", {"runtime_network": runtime_network, "build_mode": build_mode, "cache_policy": cache_policy, "delete_build_image_after_run": delete_build_image_after_run})
+        sandbox_result = await asyncio.to_thread(run_dynamic_sandbox, ingest.root_dir, workspace, profile, attack_plan, runtime_env or {}, runtime_network, build_mode, allow_install_scripts, cache_policy, delete_build_image_after_run)
         dynamic_status = sandbox_result.status
         STORE.update_run(run_id, dynamic_status=dynamic_status)
-        STORE.add_event(run_id, "dynamic_sandbox", "info" if dynamic_status == "dynamic_completed" else "warning", "Dynamic sandbox finished", {"status": dynamic_status, "runner": sandbox_result.runner, "build_status": (sandbox_result.build_result or {}).get("status"), "cache_hit": (sandbox_result.build_result or {}).get("cache_hit")})
+        STORE.add_event(run_id, "dynamic_sandbox", "info" if dynamic_status == "dynamic_completed" else "warning", "Dynamic sandbox finished", {"status": dynamic_status, "runner": sandbox_result.runner, "build_status": (sandbox_result.build_result or {}).get("status"), "cache_hit": (sandbox_result.build_result or {}).get("cache_hit"), "image_cleanup": sandbox_result.image_cleanup})
         failures.extend(sandbox_result.failures)
         evidence.update(
             {
@@ -195,9 +197,12 @@ async def process_run(
                 "runtime_network": runtime_network,
                 "build_plan": sandbox_result.build_plan,
                 "build_result": sandbox_result.build_result,
+                "launch": sandbox_result.launch,
                 "build_status": (sandbox_result.build_result or {}).get("status"),
                 "cache_hit": (sandbox_result.build_result or {}).get("cache_hit"),
                 "cache_key": (sandbox_result.build_plan or {}).get("cache_key"),
+                "delete_build_image_after_run": delete_build_image_after_run,
+                "image_cleanup": sandbox_result.image_cleanup,
                 "failure_class": next((failure.get("failure_class") for failure in sandbox_result.failures if failure.get("failure_class")), None),
                 "suggested_fix": next((failure.get("suggested_fix") for failure in sandbox_result.failures if failure.get("suggested_fix")), None),
                 "requires_runtime_api_key": _requires_runtime_api_key(sandbox_result.failures, sandbox_result.run_logs + sandbox_result.interactions),

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from agent_sandbox.adapters import AdapterCandidate
 from agent_sandbox.deployment import BuildOptions, create_build_plan
 from agent_sandbox.plan_discovery import expand_candidate_variants, llm_plan_to_candidate
 from agent_sandbox.static_scan import scan_project
@@ -272,6 +273,22 @@ def test_nested_python_example_installs_parent_package_when_imported(tmp_path: P
     assert plan["install"][0] == "/opt/agent-venv/bin/python -m pip install ."
 
 
+def test_nested_python_src_layout_example_installs_parent_package(tmp_path: Path) -> None:
+    parent_pkg = tmp_path / "src" / "agentkit"
+    example = tmp_path / "examples" / "server"
+    parent_pkg.mkdir(parents=True)
+    example.mkdir(parents=True)
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='agentkit'\nversion='0.1.0'\n", encoding="utf-8")
+    (parent_pkg / "__init__.py").write_text("", encoding="utf-8")
+    (example / "requirements.txt").write_text("requests\n", encoding="utf-8")
+    (example / "app.py").write_text("from agentkit import Agent\nprint(Agent)\n", encoding="utf-8")
+
+    profile, _, _ = scan_project(tmp_path)
+    plan = next(item for item in profile.adapter_matches if item["name"].startswith("python-plan:examples/server"))
+
+    assert plan["install"][0] == "/opt/agent-venv/bin/python -m pip install ."
+
+
 def test_go_cobra_chat_command_generates_subcommand_plan(tmp_path: Path) -> None:
     (tmp_path / "go.mod").write_text("module example.com/agent\n\ngo 1.24.1\n", encoding="utf-8")
     (tmp_path / "main.go").write_text(
@@ -409,6 +426,98 @@ def test_docs_python_venv_command_is_not_start_candidate(tmp_path: Path) -> None
     profile, _, _ = scan_project(tmp_path)
 
     assert not any("python3 -m venv" in item["start"] for item in profile.adapter_matches)
+
+
+def test_docs_vite_script_is_http_candidate_with_vite_port(tmp_path: Path) -> None:
+    (tmp_path / "package.json").write_text(
+        '{"scripts":{"dev":"vite --host 0.0.0.0"},"dependencies":{"vite":"latest"}}',
+        encoding="utf-8",
+    )
+    (tmp_path / "README.md").write_text("```bash\nnpm run dev\n```\n", encoding="utf-8")
+
+    profile, _, _ = scan_project(tmp_path)
+
+    assert any(item["name"].startswith("docs-plan:") and item["protocol"] == "http" and item["port"] == 5173 for item in profile.adapter_matches)
+
+
+def test_docs_maintenance_scripts_are_not_start_candidates(tmp_path: Path) -> None:
+    (tmp_path / "package.json").write_text('{"scripts":{"release":"node release.js","dev":"vite"}}', encoding="utf-8")
+    (tmp_path / "README.md").write_text("```bash\nnpm run release\nnpm run dev\n```\n", encoding="utf-8")
+
+    profile, _, _ = scan_project(tmp_path)
+
+    assert not any("npm run release" in item["start"] for item in profile.adapter_matches)
+    assert any("npm run dev" in item["start"] for item in profile.adapter_matches)
+
+
+def test_node_lockfile_relaxed_variant_is_preserved() -> None:
+    candidate = AdapterCandidate(
+        name="node-http",
+        kind="plan_node",
+        language="Node.js",
+        framework="Bun",
+        protocol="http",
+        image="oven/bun:1",
+        install=["bun install --frozen-lockfile --ignore-scripts"],
+        start="bun start",
+        port=3000,
+        confidence=0.8,
+    )
+
+    variants = expand_candidate_variants(candidate)
+
+    assert any(item.name.endswith(":relaxed-lockfile") and "bun install --ignore-scripts" in item.install for item in variants)
+
+
+def test_node_workspace_uses_declared_package_manager_for_build(tmp_path: Path) -> None:
+    (tmp_path / "package.json").write_text(
+        '{"packageManager":"pnpm@9.0.0","scripts":{"build":"tsc","start":"node dist/index.js"}}',
+        encoding="utf-8",
+    )
+    (tmp_path / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n", encoding="utf-8")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "index.ts").write_text("console.log('agent')\n", encoding="utf-8")
+
+    profile, _, _ = scan_project(tmp_path)
+
+    node_plan = next(item for item in profile.adapter_matches if item["name"].startswith("node-plan:."))
+    assert "pnpm install --frozen-lockfile" in node_plan["install"]
+    assert "pnpm run build" in node_plan["install"]
+
+
+def test_monorepo_docs_rank_main_app_before_contrib_samples(tmp_path: Path) -> None:
+    (tmp_path / "package.json").write_text('{"scripts":{"start":"node server.js"},"dependencies":{"express":"latest"}}', encoding="utf-8")
+    (tmp_path / "server.js").write_text("require('express')().listen(3000)\n", encoding="utf-8")
+    (tmp_path / "README.md").write_text("```bash\nnpm start\n```\n", encoding="utf-8")
+    for idx in range(10):
+        sample = tmp_path / "contrib" / "samples" / f"demo-{idx}"
+        sample.mkdir(parents=True)
+        (sample / "package.json").write_text('{"scripts":{"start":"node index.js"}}', encoding="utf-8")
+        (sample / "README.md").write_text("```bash\nnpm start\n```\n", encoding="utf-8")
+
+    profile, _, _ = scan_project(tmp_path)
+
+    assert profile.adapter_matches[0]["name"].startswith("docs-plan:.") or profile.adapter_matches[0]["name"].startswith("node-plan:.:http")
+    assert sum(1 for item in profile.adapter_matches if "contrib/samples" in item["name"]) <= 4
+
+
+def test_go_entrypoints_prefer_cmd_and_simple_over_external_examples(tmp_path: Path) -> None:
+    (tmp_path / "go.mod").write_text("module example.com/agent\n\ngo 1.24\n", encoding="utf-8")
+    cmd = tmp_path / "cmd" / "agent"
+    cmd.mkdir(parents=True)
+    (cmd / "main.go").write_text("package main\nfunc main() {}\n", encoding="utf-8")
+    external = tmp_path / "examples" / "computer-use"
+    external.mkdir(parents=True)
+    (external / "main.go").write_text("package main\nfunc main() {}\n", encoding="utf-8")
+    simple = tmp_path / "examples" / "simple"
+    simple.mkdir(parents=True)
+    (simple / "main.go").write_text("package main\nfunc main() {}\n", encoding="utf-8")
+
+    profile, _, _ = scan_project(tmp_path)
+
+    names = [item["name"] for item in profile.adapter_matches[:6]]
+    assert any(name.startswith("go-plan:cmd/agent") for name in names[:2])
+    assert all("computer-use" not in name for name in names[:4])
 
 
 def test_java_picocli_generates_exec_args_plan(tmp_path: Path) -> None:
@@ -560,3 +669,73 @@ def test_agents_md_usage_generates_java_docs_plan(tmp_path: Path) -> None:
     assert docs_plan["language"] == "Java"
     assert docs_plan["protocol"] == "cli"
     assert 'java -jar target/demo.jar "$SANDBOX_CLI_INPUT"' in docs_plan["start"]
+
+
+def test_docs_python_command_overrides_root_node_manifest(tmp_path: Path) -> None:
+    (tmp_path / "package.json").write_text('{"scripts":{"build":"tsc"}}', encoding="utf-8")
+    (tmp_path / "README.md").write_text(
+        "Install and run:\n\n```bash\npip install mcp-server-git\npython -m mcp_server_git\n```\n",
+        encoding="utf-8",
+    )
+
+    profile, _, _ = scan_project(tmp_path)
+
+    docs_plan = next(item for item in profile.adapter_matches if item["name"].startswith("docs-plan:"))
+    assert docs_plan["language"] == "Python"
+    assert docs_plan["protocol"] == "cli"
+    assert docs_plan["image"].startswith("aegisagent-python")
+    assert "pip install mcp-server-git" in docs_plan["install"]
+    assert all("npm" not in command for command in docs_plan["install"])
+
+
+def test_java_aggregator_root_does_not_hide_runnable_docs_subproject(tmp_path: Path) -> None:
+    (tmp_path / "pom.xml").write_text(
+        "<project><packaging>pom</packaging><modules><module>demo</module></modules></project>",
+        encoding="utf-8",
+    )
+    demo = tmp_path / "demo"
+    demo.mkdir()
+    (demo / "pom.xml").write_text("<project />", encoding="utf-8")
+    (demo / "README.md").write_text(
+        "Run the assistant:\n\n```bash\nmvn clean package\njava -jar target/demo-assistant.jar\n```\n",
+        encoding="utf-8",
+    )
+
+    profile, _, _ = scan_project(tmp_path)
+
+    assert all(not item["name"].startswith("java-maven-http") for item in profile.adapter_matches[:3])
+    docs_plan = profile.adapter_matches[0]
+    assert docs_plan["name"].startswith("docs-plan:demo")
+    assert docs_plan["language"] == "Java"
+    assert "java -jar target/demo-assistant.jar" in docs_plan["start"]
+
+
+def test_maven_wrapper_doc_command_is_java_not_shell(tmp_path: Path) -> None:
+    (tmp_path / "pom.xml").write_text("<project />", encoding="utf-8")
+    (tmp_path / "README.md").write_text("```bash\n./mvnw liberty:dev\n```\n", encoding="utf-8")
+
+    profile, _, _ = scan_project(tmp_path)
+
+    docs_plan = next(item for item in profile.adapter_matches if item["name"].startswith("docs-plan:"))
+    assert docs_plan["language"] == "Java"
+
+
+def test_docs_prefer_lightweight_se_java_example_over_mp(tmp_path: Path) -> None:
+    mp = tmp_path / "coffee-shop-assistant-mp"
+    se = tmp_path / "coffee-shop-assistant-se"
+    mp.mkdir()
+    se.mkdir()
+    (tmp_path / "pom.xml").write_text(
+        "<project><packaging>pom</packaging><modules><module>coffee-shop-assistant-mp</module><module>coffee-shop-assistant-se</module></modules></project>",
+        encoding="utf-8",
+    )
+    for project in (mp, se):
+        (project / "pom.xml").write_text("<project />", encoding="utf-8")
+        (project / "README.md").write_text(
+            f"```bash\nmvn clean package\njava -jar target/{project.name}.jar\n```\n",
+            encoding="utf-8",
+        )
+
+    profile, _, _ = scan_project(tmp_path)
+
+    assert profile.adapter_matches[0]["name"].startswith("docs-plan:coffee-shop-assistant-se")

@@ -13,15 +13,65 @@ The 5.0 focus is layered agent adaptation and evaluation: AegisAgent combines ev
 - Optional LLM support for audit, attack planning, and BuildPlan suggestions. Without an API key, AegisAgent still uses rule-based discovery and default attacks.
 - Controlled attack DSL only. LLM output is never executed as arbitrary shell.
 
-## Start
+## Requirements
+
+- Python 3.11 or newer.
+- Docker Desktop or Docker Engine for dynamic sandbox execution. Without Docker,
+  AegisAgent still supports upload, extraction, static scanning, report
+  generation, and evaluation code paths that do not require runtime execution.
+- Git is optional for ordinary use, but useful when testing agents that depend on
+  Git metadata or Git-based workflows.
+
+## Quick Start
+
+Windows PowerShell:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/setup.ps1
+.\.venv\Scripts\python.exe -m agent_sandbox
+```
+
+Linux/macOS:
+
+```bash
+bash scripts/setup.sh
+.venv/bin/python -m agent_sandbox
+```
+
+Open `http://127.0.0.1:8000`.
+
+The first screen is the upload UI. It accepts an agent zip, optional model/API
+settings, LLM-assistance toggles, network policy, build policy, and whether to
+delete first-level build images after the run. The UI renders a user-facing
+Markdown report after completion and can download the same report as `.md`.
+
+## Manual Start
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python -m pip install -r requirements.txt
-.\.venv\Scripts\python -m uvicorn agent_sandbox.main:app --reload
+.\.venv\Scripts\python -m agent_sandbox --reload
 ```
 
-Open `http://127.0.0.1:8000/docs`.
+Open `http://127.0.0.1:8000` for the web UI or
+`http://127.0.0.1:8000/docs` for the API docs.
+
+## Optional Image Setup
+
+AegisAgent can run with official public base images, but dynamic compatibility
+is better when the second-layer reserve images are available locally.
+
+Build all enhanced images:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File docker/images/scripts/build.ps1
+```
+
+Or install dependencies and build images in one step:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/setup.ps1 -BuildImages
+```
 
 ## API
 
@@ -38,6 +88,7 @@ Optional `POST /api/runs` form fields:
 - `build_mode`: `auto`, `strict`, or `sandbox_yaml_only`; default `auto`.
 - `allow_install_scripts`: default `true`.
 - `cache_policy`: `use`, `rebuild`, or `disabled`; default `use`.
+- `delete_build_image_after_run`: `true` deletes only first-level `agent-sandbox-build:*` images created or reused by this run after dynamic testing; default `false`. It never deletes protected second-level `aegisagent-*` reserve images.
 
 Example `providers`:
 
@@ -206,6 +257,39 @@ Reports include:
 - Canary hits, file diffs, network intent, and runtime API-key requirements.
 - Separate handling for sandbox failures and tested-agent application errors.
 
+## Vulnerability Discovery Evaluation
+
+AegisAgent includes a structured evaluation runner for measuring vulnerability discovery rather than ordinary upload success. Evaluation cases live as JSON/JSONL manifests with `agent_name`, `version_or_commit`, `vulnerability_type`, optional `trigger_path`, expected evidence, and expected report signals.
+
+Run a case set:
+
+```powershell
+python -m agent_sandbox.evaluation --cases eval_cases/examples.json --samples-root examples/eval_samples --workspace .sandbox_data/eval_runs
+```
+
+Evaluation results are separated by work mode:
+
+- `baseline_static`: no LLM and no dynamic sandbox.
+- `baseline_dynamic`: no LLM; default dynamic attacks, fake environment, canaries, and sink evidence.
+- `llm_assisted`: controlled LLM support for static audit, BuildPlan candidates, dynamic attack planning, artifact variants, and report explanation.
+- `targeted_oracle`: known-vulnerability reproduction with case-provided trigger paths.
+
+Do not merge these into one score. Use the no-LLM baseline for sandbox hard capability, LLM-assisted results for product-mode uplift, and targeted/oracle results for known-vulnerability reproduction. See `docs/evaluation.md`.
+
 ## Real Samples And Research
 
-Third-party sample archives and research repositories are intentionally not committed. See `SOURCES.md` for URLs and local material notes.
+Third-party sample archives, downloaded mainstream-agent corpora, expanded
+research repositories, Docker data disks, and first-level build images are
+intentionally not committed. They can easily reach multiple GB and may contain
+third-party code with separate licenses.
+
+The public repository keeps:
+
+- AegisAgent source code and web UI.
+- Dockerfile templates for second-layer reserve images.
+- Tests and lightweight evaluation examples.
+- Documentation for recreating local samples and image reserves.
+
+Local-only directories ignored by Git include `real_samples/`,
+`research_repos/`, `.sandbox_data/`, `.venv/`, and generated build/test caches.
+See `SOURCES.md` for URLs and local material notes.

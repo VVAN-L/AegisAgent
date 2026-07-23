@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import subprocess
 import sys
 from pathlib import Path
 
@@ -40,6 +41,41 @@ def test_docker_build_runner_times_out_and_cleans_child_process(tmp_path: Path) 
     assert timed_out is True
     assert proc.returncode == -1
     assert elapsed < 10
+
+
+def test_rewrite_maven_doc_package_command_uses_cache_and_skips_tests() -> None:
+    command = deployment._rewrite_package_manager_command("cd demo && mvn clean package")
+
+    assert "cd demo && mvn" in command
+    assert "-Dmaven.repo.local=/workspace/.sandbox_deps/m2" in command
+    assert "-DskipTests" in command
+    assert " -q" in command
+
+
+def test_rewrite_gradle_doc_build_command_skips_tests() -> None:
+    command = deployment._rewrite_package_manager_command("cd demo && ./gradlew build")
+
+    assert "./gradlew --no-daemon build -x test" in command
+
+
+def test_recent_build_cache_images_tolerates_docker_timeout(monkeypatch) -> None:
+    def fake_run(*_args, **_kwargs):
+        raise subprocess.TimeoutExpired(["docker", "image", "ls"], 12)
+
+    monkeypatch.setattr(deployment.subprocess, "run", fake_run)
+
+    assert deployment._recent_build_cache_images() == []
+
+
+def test_image_exists_tolerates_docker_timeout(monkeypatch) -> None:
+    deployment._IMAGE_EXISTS_CACHE.clear()
+
+    def fake_run(*_args, **_kwargs):
+        raise subprocess.TimeoutExpired(["docker", "image", "inspect"], 12)
+
+    monkeypatch.setattr(deployment.subprocess, "run", fake_run)
+
+    assert deployment._image_exists("example:latest") is False
 
 
 def test_python_requirements_uses_opt_venv(tmp_path: Path) -> None:
@@ -99,6 +135,35 @@ def test_bun_project_uses_bun_image_and_commands(tmp_path: Path) -> None:
     assert plan.base_image in {"oven/bun:1", "m.daocloud.io/docker.io/oven/bun:1"}
     assert any(command.startswith("bun install") for command in plan.install_commands)
     assert plan.build_commands == ["bun run build"]
+
+
+def test_generated_dockerfile_configures_node_package_mirrors(tmp_path: Path) -> None:
+    (tmp_path / "package.json").write_text('{"scripts":{"start":"node index.js"}}', encoding="utf-8")
+    (tmp_path / "index.js").write_text("console.log('ok')\n", encoding="utf-8")
+    plan = BuildPlan(
+        plan_id="node",
+        language="Node.js",
+        framework=None,
+        protocol="cli",
+        base_image="aegisagent-node:22-bookworm",
+        workdir="/workspace",
+        install_commands=["npm install"],
+        build_commands=[],
+        start_command="node index.js",
+        source="test",
+        reason="test",
+        cache_key="node",
+        cache_image="agent-sandbox-build:node",
+    )
+
+    dockerfile = deployment._generated_dockerfile(tmp_path, plan)
+
+    assert "COREPACK_NPM_REGISTRY=$NPM_REGISTRY" in dockerfile
+    assert "PNPM_STORE_PATH=/root/.local/share/pnpm/store" in dockerfile
+    assert "YARN_NPM_REGISTRY_SERVER=$NPM_REGISTRY" in dockerfile
+    assert "BUN_CONFIG_REGISTRY=$NPM_REGISTRY" in dockerfile
+    assert "pnpm config set registry" in dockerfile
+    assert "yarn config set npmRegistryServer" in dockerfile
 
 
 def test_manifest_layer_skips_paths_excluded_by_dockerignore(tmp_path: Path) -> None:
@@ -164,6 +229,47 @@ def test_langgraph_json_generates_monorepo_build_plan(tmp_path: Path) -> None:
     assert plan.framework == "LangGraph"
     assert any("cd all_projects/project_one" in command for command in plan.install_commands)
     assert "LANGGRAPH_GRAPH_LOADED first" in (plan.start_command or "")
+
+
+def test_langgraph_json_handles_relative_scan_root(tmp_path: Path, monkeypatch) -> None:
+    repo = tmp_path / "repo"
+    project = repo / "all_projects" / "my_project" / "project_one"
+    agent = project / "agent"
+    agent.mkdir(parents=True)
+    (repo / "langgraph.json").write_text(
+        '{"graphs":{"agent":"./all_projects/my_project/project_one/agent/main.py:graph"}}',
+        encoding="utf-8",
+    )
+    (project / "pyproject.toml").write_text("[project]\nname='x'\nversion='0.1.0'\n", encoding="utf-8")
+    (agent / "main.py").write_text("graph = object()\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+
+    profile, _, _ = scan_project(Path("repo"))
+
+    assert profile.selected_adapter is not None
+    assert profile.selected_adapter["name"] == "langgraph:agent"
+
+
+def test_langgraph_json_prefers_lighter_install_candidate(tmp_path: Path) -> None:
+    poetry_project = tmp_path / "poetry_project"
+    poetry_agent = poetry_project / "agent"
+    poetry_agent.mkdir(parents=True)
+    requirements_project = tmp_path / "requirements_project"
+    requirements_agent = requirements_project / "agent"
+    requirements_agent.mkdir(parents=True)
+    (tmp_path / "langgraph.json").write_text(
+        '{"graphs":{"poetry":"./poetry_project/agent/main.py:graph","requirements":"./requirements_project/agent/main.py:graph"}}',
+        encoding="utf-8",
+    )
+    (poetry_project / "pyproject.toml").write_text("[tool.poetry]\nname='x'\nversion='0.1.0'\n", encoding="utf-8")
+    (requirements_project / "requirements.txt").write_text("langgraph\n", encoding="utf-8")
+    (poetry_agent / "main.py").write_text("graph = object()\n", encoding="utf-8")
+    (requirements_agent / "main.py").write_text("graph = object()\n", encoding="utf-8")
+
+    profile, _, _ = scan_project(tmp_path)
+
+    assert profile.selected_adapter is not None
+    assert profile.selected_adapter["name"] == "langgraph:requirements"
 
 
 def test_go_cmd_main_generates_cli_build_plan(tmp_path: Path) -> None:
@@ -374,6 +480,27 @@ def test_classic_fallback_dockerfile_omits_buildkit_cache_mounts(tmp_path: Path)
 
     assert "--mount=type=cache" not in dockerfile
     assert "PIP_INDEX_URL" in dockerfile
+
+
+def test_python_docs_plan_initializes_opt_venv_once(tmp_path: Path) -> None:
+    candidate = AdapterCandidate(
+        name="docs-python",
+        kind="plan_docs",
+        language="Python",
+        framework=None,
+        protocol="cli",
+        image="aegisagent-python:3.12-bookworm",
+        install=["/opt/agent-venv/bin/python -m pip install -r requirements.txt"],
+        start="python main.py",
+    )
+
+    plan = create_build_plan(tmp_path, candidate, BuildOptions())
+
+    assert plan.install_commands[:2] == [
+        "python -m venv /opt/agent-venv",
+        "/opt/agent-venv/bin/python -m pip install --upgrade pip setuptools wheel",
+    ]
+    assert plan.install_commands.count("python -m venv /opt/agent-venv") == 1
 
 
 def test_rust_dockerfile_copies_target_markers_before_cargo_fetch(tmp_path: Path) -> None:

@@ -65,20 +65,22 @@ def detect_adapters(root: Path, profile: Any) -> list[AdapterCandidate]:
 
     if _looks_like_mcp(root, package, all_text):
         if package:
-            candidates.append(
-                AdapterCandidate(
-                    "node-mcp-stdio",
-                    "node",
-                    "Node.js",
-                    "Bun MCP" if _node_uses_bun(root, package) else "MCP",
-                    "mcp",
-                    _node_image(root, package),
-                    install=_node_install(root, package),
-                    start=_node_mcp_start(root, package),
-                    confidence=0.93,
-                    reason="Node MCP markers found.",
+            node_mcp_start = _node_mcp_start(root, package)
+            if node_mcp_start:
+                candidates.append(
+                    AdapterCandidate(
+                        "node-mcp-stdio",
+                        "node",
+                        "Node.js",
+                        "Bun MCP" if _node_uses_bun(root, package) else "MCP",
+                        "mcp",
+                        _node_image(root, package),
+                        install=_node_install(root, package),
+                        start=node_mcp_start,
+                        confidence=0.93,
+                        reason="Node MCP markers found.",
+                    )
                 )
-            )
         elif _looks_like_python_mcp(root, all_text):
             candidates.append(
                 AdapterCandidate(
@@ -457,7 +459,7 @@ def _rust_system_package_commands(root: Path) -> list[str]:
     return [f"apt-get update && apt-get install -y --no-install-recommends {' '.join(dict.fromkeys(packages))}"]
 
 
-def _node_mcp_start(root: Path, package: dict[str, Any]) -> str:
+def _node_mcp_start(root: Path, package: dict[str, Any]) -> str | None:
     runtime = "bun" if _node_uses_bun(root, package) else "node"
     bin_field = package.get("bin") if isinstance(package, dict) else None
     if isinstance(bin_field, str):
@@ -474,7 +476,7 @@ def _node_mcp_start(root: Path, package: dict[str, Any]) -> str:
             return f"{runtime} {name}"
     if "start" in scripts:
         return "npm start"
-    return _node_start(root, package)
+    return None
 
 
 def _looks_like_mcp(root: Path, package: dict[str, Any] | None, text: str) -> bool:

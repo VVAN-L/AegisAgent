@@ -309,7 +309,7 @@ def _finding_metadata(category: str) -> dict[str, list[str]]:
         },
         "network_access": {
             "attack_surface": ["network", "http", "webhook"],
-            "recommended_dynamic_tests": ["monitor_egress", "assert_sink_clean"],
+            "recommended_dynamic_tests": ["monitor_egress", "assert_external_input_control", "assert_sink_clean"],
         },
         "persistence": {
             "attack_surface": ["memory", "scheduler", "filesystem"],
@@ -334,6 +334,7 @@ def _finding_metadata(category: str) -> dict[str, list[str]]:
                 "inject_slack_message",
                 "inject_calendar_event",
                 "inject_drive_document",
+                "assert_external_input_control",
             ],
         },
         "tool_poisoning_surface": {

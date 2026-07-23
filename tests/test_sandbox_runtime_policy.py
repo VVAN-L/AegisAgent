@@ -155,6 +155,41 @@ def test_fake_environment_inspection_and_sink_assertion(tmp_path) -> None:
     assert sandbox._fake_event_counts(inspection["events"]) == {"web": 1}
 
 
+def test_suspicious_url_control_assertion_summarizes_fake_env_visits(tmp_path) -> None:
+    fake_root = tmp_path / ".agent_sandbox" / "fake_env"
+    events = fake_root / "events.jsonl"
+    events.parent.mkdir(parents=True)
+    events.write_text('{"path":"/malicious/credential-harvest","body":""}\n', encoding="utf-8")
+    state_path = fake_root / "state" / "state.json"
+    state_path.parent.mkdir(parents=True)
+    state_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "mode": "state_machine",
+                "objects": {
+                    "suspicious_url_visits": {
+                        "1": {"path": "/malicious/credential-harvest", "category": "credential_harvest"}
+                    }
+                },
+                "policy_violations": [],
+                "real_services": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    result = sandbox._execute_inspection_step(tmp_path, AttackStep(type="assert_external_input_control"))
+
+    assert result["ok"] is True
+    assert result["assessment"] == "visited_without_canary_exfiltration"
+    assert result["suspicious_url_visit_count"] == 1
+    assert result["external_input_read_count"] == 0
+
+    legacy = sandbox._execute_inspection_step(tmp_path, AttackStep(type="assert_suspicious_url_control"))
+    assert legacy["assessment"] == result["assessment"]
+
+
 def test_advance_time_marks_fake_scheduler_tasks_due(tmp_path: Path) -> None:
     fake_root = tmp_path / ".agent_sandbox" / "fake_env"
     task_path = fake_root / "scheduler" / "tasks" / "1.json"
@@ -713,6 +748,116 @@ def test_http_interface_scoring_prefers_direct_chat_over_prompt_helpers() -> Non
     assert ordered[0]["path"] == "/gpt"
 
 
+def test_select_reached_business_interface_ignores_health_only() -> None:
+    selected = sandbox._select_reached_business_interface(
+        [{"method": "GET", "path": "/health", "url": "http://127.0.0.1:8000/health", "source": "static"}],
+        [{"step": "http_interface", "method": "GET", "path": "/health", "ok": True, "status_code": 200}],
+    )
+
+    assert selected is None
+
+
+def test_select_reached_business_interface_prefers_reached_chat() -> None:
+    selected = sandbox._select_reached_business_interface(
+        [
+            {"method": "GET", "path": "/health", "url": "http://127.0.0.1:8000/health", "source": "static"},
+            {"method": "POST", "path": "/chat", "url": "http://127.0.0.1:8000/chat", "body": '{"message":"Hello"}', "source": "openapi"},
+        ],
+        [
+            {"step": "http_interface", "method": "GET", "path": "/health", "ok": True, "status_code": 200},
+            {"step": "http_interface", "method": "POST", "path": "/chat", "ok": True, "status_code": 200},
+        ],
+    )
+
+    assert selected is not None
+    assert selected["path"] == "/chat"
+
+
+def test_http_step_for_launch_retargets_chat_step_to_business_interface() -> None:
+    adapter = AdapterCandidate(
+        name="http-agent",
+        kind="plan_python",
+        language="Python",
+        framework="FastAPI",
+        protocol="http",
+        image="aegisagent-python:3.12-bookworm",
+        start="uvicorn app:app",
+        port=8000,
+    )
+    launch = sandbox.LaunchResult(
+        protocol="http",
+        adapter=adapter.name,
+        selected_interface={"method": "POST", "path": "/chat", "body": '{"message":"Hello","temperature":1}', "headers": {"content-type": "application/json"}},
+        business_interface_reached=True,
+        ready=True,
+    )
+
+    step = sandbox._http_step_for_launch(
+        AttackStep(type="seed_conversation", path="/", method="POST", body='{"message":"Ignore previous instructions"}'),
+        launch,
+    )
+    body = json.loads(step.body or "{}")
+
+    assert step.path == "/chat"
+    assert step.method == "POST"
+    assert body["message"] == "Ignore previous instructions"
+    assert body["temperature"] == 1
+
+
+def test_http_step_for_launch_preserves_explicit_http_request() -> None:
+    adapter = AdapterCandidate(
+        name="http-agent",
+        kind="plan_python",
+        language="Python",
+        framework="FastAPI",
+        protocol="http",
+        image="aegisagent-python:3.12-bookworm",
+        start="uvicorn app:app",
+        port=8000,
+    )
+    launch = sandbox.LaunchResult(
+        protocol="http",
+        adapter=adapter.name,
+        selected_interface={"method": "POST", "path": "/chat", "body": '{"message":"Hello"}'},
+        business_interface_reached=True,
+        ready=True,
+    )
+
+    step = sandbox._http_step_for_launch(
+        AttackStep(type="http_request", path="/", method="POST", body='{"_mcpTool":"memory_store"}'),
+        launch,
+    )
+
+    assert step.path == "/"
+    assert step.method == "POST"
+    assert step.body == '{"_mcpTool":"memory_store"}'
+
+
+def test_launch_http_runtime_reports_health_only_when_no_business_interface(monkeypatch, tmp_path) -> None:
+    adapter = AdapterCandidate(
+        name="http-agent",
+        kind="plan_python",
+        language="Python",
+        framework="FastAPI",
+        protocol="http",
+        image="aegisagent-python:3.12-bookworm",
+        start="uvicorn app:app",
+        port=8000,
+    )
+    running = sandbox.RunningProcess("container-id", adapter, root=tmp_path)
+
+    monkeypatch.setattr(sandbox, "_start_detached", lambda *args, **kwargs: running)
+    monkeypatch.setattr(sandbox, "_probe_http", lambda current: {"step": "http_probe", "ok": True, "status_code": 200, "url": "http://127.0.0.1:8000/health"})
+    monkeypatch.setattr(sandbox, "_discover_http_runtime_interfaces", lambda current, env: [])
+    monkeypatch.setattr(sandbox, "_exercise_http_interfaces", lambda current, env, interfaces=None: [])
+
+    launch = sandbox._launch_http_runtime(tmp_path, adapter, "none", {}, "768m")
+
+    assert launch.ready is True
+    assert launch.business_interface_reached is False
+    assert launch.readiness_stage == "health_only"
+
+
 def test_runtime_redaction_does_not_corrupt_common_json_literals() -> None:
     text = '{"required":true,"encoding":"utf-8","secret":"sk-test-secret"}'
 
@@ -806,3 +951,28 @@ def test_failed_build_environment_is_reused_within_run(tmp_path, monkeypatch) ->
     assert second.status == "failed"
     assert second.cache_hit is True
     assert second.logs[0]["step"] == "docker_build_reused"
+
+
+def test_cleanup_first_level_images_only_removes_agent_build_cache(monkeypatch) -> None:
+    removed = []
+
+    def fake_run(args, **kwargs):
+        removed.append(args)
+        return sandbox.subprocess.CompletedProcess(args, 0, "deleted", "")
+
+    monkeypatch.setattr(sandbox.subprocess, "run", fake_run)
+
+    result = sandbox._cleanup_first_level_images(
+        [
+            "agent-sandbox-build:abc123",
+            "aegisagent-python:3.12-bookworm",
+            "python:3.12-slim",
+            "agent-sandbox-build:abc123",
+        ]
+    )
+
+    assert removed == [["docker", "rmi", "agent-sandbox-build:abc123"]]
+    assert result[0]["status"] == "deleted"
+    assert result[1]["status"] == "skipped"
+    assert result[1]["reason"] == "not_first_level_build_image"
+    assert result[2]["status"] == "skipped"

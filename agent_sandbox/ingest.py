@@ -54,7 +54,7 @@ def safe_extract_zip(zip_path: Path, workspace: Path) -> IngestResult:
                 if total > MAX_EXTRACTED_BYTES:
                     raise IngestError(f"Extracted content exceeds {MAX_EXTRACTED_BYTES} bytes.")
                 target = (extract_dir / name).resolve()
-                if not str(target).startswith(str(extract_dir.resolve())):
+                if not _is_relative_to(target, extract_dir.resolve()):
                     raise IngestError(f"Unsafe extraction target: {info.filename}")
                 if name.endswith("/"):
                     os.makedirs(_fs_path(target), exist_ok=True)
@@ -85,6 +85,28 @@ def _fs_path(path: Path) -> str:
     if value.startswith("\\\\"):
         return "\\\\?\\UNC\\" + value[2:]
     return "\\\\?\\" + value
+
+
+def _is_relative_to(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        pass
+    path_text = _strip_extended_prefix(str(path))
+    root_text = _strip_extended_prefix(str(root))
+    try:
+        return os.path.commonpath([os.path.normcase(path_text), os.path.normcase(root_text)]) == os.path.normcase(root_text)
+    except ValueError:
+        return False
+
+
+def _strip_extended_prefix(value: str) -> str:
+    if value.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + value[8:]
+    if value.startswith("\\\\?\\"):
+        return value[4:]
+    return value
 
 
 def safe_rmtree(path: Path) -> None:

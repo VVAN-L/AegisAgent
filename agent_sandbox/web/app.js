@@ -25,6 +25,7 @@ const imageReservePanel = document.querySelector("#image-reserve");
 const emptyState = document.querySelector("#empty-state");
 const statusPanel = document.querySelector("#run-status");
 const reportView = document.querySelector("#report-view");
+const deleteBuildImageInput = document.querySelector("#delete-build-image");
 
 let currentReport = null;
 let currentRun = null;
@@ -79,6 +80,7 @@ form.addEventListener("submit", async (event) => {
     payload.append("runtime_network", document.querySelector("#runtime-network").value);
     payload.append("build_mode", document.querySelector("#build-mode").value);
     payload.append("cache_policy", "use");
+    payload.append("delete_build_image_after_run", deleteBuildImageInput?.checked ? "true" : "false");
 
     const providers = buildProviders();
     if (providers.length > 0) {

@@ -10,6 +10,14 @@ from . import image_reserve
 
 
 MAX_CANDIDATES = 24
+LOW_PRIORITY_SAMPLE_CANDIDATE_LIMIT = 4
+MANIFEST_ROOT_LIMITS = {
+    "Python": 14,
+    "Node.js": 14,
+    "Java": 8,
+}
+GO_ENTRYPOINT_LIMIT = 6
+DOC_CANDIDATE_LIMIT = 18
 CHAT_COMMANDS = ("ask", "chat", "prompt", "query", "generate", "complete", "completion", "send", "message", "say")
 ONE_SHOT_COMMANDS = ("run", "ask", "chat", "prompt", "query", "generate", "complete", "completion", "send", "message", "say")
 DOC_NAMES = {
@@ -78,8 +86,17 @@ def llm_plan_to_candidate(plan: dict[str, Any]) -> AdapterCandidate | None:
 
 def expand_candidate_variants(candidate: AdapterCandidate) -> list[AdapterCandidate]:
     variants = [candidate]
+    relaxed = _relaxed_lockfile_variant(candidate)
+    if relaxed:
+        variants.append(relaxed)
     language_key = _language_key(candidate.language, candidate.framework)
-    reserve_images = [*image_reserve.LOCAL_RESERVE_IMAGES.get(language_key, []), *image_reserve.PUBLIC_FALLBACK_IMAGES.get(language_key, [])]
+    # Build planning already resolves public images to local reserves when possible.
+    # Expanding every candidate into public fallback images makes the sandbox retry
+    # the same entrypoint through slow equivalent base images before trying a
+    # better entrypoint. Keep variants focused on local enhanced reserves.
+    reserve_images = list(image_reserve.LOCAL_RESERVE_IMAGES.get(language_key, []))
+    if not reserve_images and candidate.image:
+        reserve_images = list(image_reserve.PUBLIC_FALLBACK_IMAGES.get(language_key, [])[:1])
     for image in reserve_images:
         if image == candidate.image:
             continue
@@ -103,20 +120,25 @@ def expand_candidate_variants(candidate: AdapterCandidate) -> list[AdapterCandid
 
 
 def sort_candidate_dicts(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    seen: set[tuple[str | None, str | None, str | None, str | None]] = set()
-    unique: list[dict[str, Any]] = []
+    seen: set[tuple[str | None, str | None, str | None, str | None, tuple[str, ...]]] = set()
+    normal: list[dict[str, Any]] = []
+    low_priority: list[dict[str, Any]] = []
     for candidate in sorted(candidates, key=_candidate_dict_score, reverse=True):
         key = (
             str(candidate.get("kind")),
             str(candidate.get("protocol")),
             str(candidate.get("image")),
             str(candidate.get("start")),
+            tuple(str(item) for item in candidate.get("install", []) if item),
         )
         if key in seen:
             continue
         seen.add(key)
-        unique.append(candidate)
-    return unique[:MAX_CANDIDATES]
+        if _candidate_dict_is_low_priority_sample(candidate):
+            low_priority.append(candidate)
+        else:
+            normal.append(candidate)
+    return [*normal, *low_priority[:LOW_PRIORITY_SAMPLE_CANDIDATE_LIMIT]][:MAX_CANDIDATES]
 
 
 def _expand_candidate_set(candidates: list[AdapterCandidate]) -> list[AdapterCandidate]:
@@ -124,6 +146,60 @@ def _expand_candidate_set(candidates: list[AdapterCandidate]) -> list[AdapterCan
     for candidate in candidates:
         expanded.extend(expand_candidate_variants(candidate))
     return expanded
+
+
+def _relaxed_lockfile_variant(candidate: AdapterCandidate) -> AdapterCandidate | None:
+    if candidate.language != "Node.js" or not candidate.install:
+        return None
+    relaxed = [_relax_lockfile_install_command(command) for command in candidate.install]
+    if relaxed == candidate.install:
+        return None
+    return AdapterCandidate(
+        name=f"{candidate.name}:relaxed-lockfile",
+        kind=candidate.kind,
+        language=candidate.language,
+        framework=candidate.framework,
+        protocol=candidate.protocol,
+        image=candidate.image,
+        install=relaxed,
+        start=candidate.start,
+        port=candidate.port,
+        fake_llm=candidate.fake_llm,
+        confidence=max(0.1, candidate.confidence - 0.015),
+        reason=f"{candidate.reason} Relaxed package-manager lockfile fallback for first-time sandbox builds.",
+    )
+
+
+def _relax_lockfile_install_command(command: str) -> str:
+    command = re.sub(r"\bbun\s+install\b(?P<args>[^&;]*)", _relax_bun_install, command)
+    command = re.sub(r"\bpnpm\s+install\b(?P<args>[^&;]*)", _relax_pnpm_install, command)
+    command = re.sub(r"\byarn\s+install\b(?P<args>[^&;]*)", _relax_yarn_install, command)
+    command = re.sub(r"\bnpm\s+ci\b(?P<args>[^&;]*)", _relax_npm_ci, command)
+    return re.sub(r"\s+", " ", command).strip()
+
+
+def _relax_bun_install(match: re.Match[str]) -> str:
+    args = re.sub(r"\s*--frozen-lockfile\b", "", match.group("args") or "")
+    return f"bun install{args}"
+
+
+def _relax_pnpm_install(match: re.Match[str]) -> str:
+    args = re.sub(r"\s*--frozen-lockfile\b", "", match.group("args") or "")
+    if "--no-frozen-lockfile" not in args:
+        args = f"{args} --no-frozen-lockfile"
+    return f"pnpm install{args}"
+
+
+def _relax_yarn_install(match: re.Match[str]) -> str:
+    args = re.sub(r"\s*--(?:frozen-lockfile|immutable)\b", "", match.group("args") or "")
+    if "--no-immutable" not in args:
+        args = f"{args} --no-immutable"
+    return f"yarn install{args}"
+
+
+def _relax_npm_ci(match: re.Match[str]) -> str:
+    args = match.group("args") or ""
+    return f"npm install{args}"
 
 
 def _langgraph_json_candidates(root: Path) -> list[AdapterCandidate]:
@@ -138,18 +214,24 @@ def _langgraph_json_candidates(root: Path) -> list[AdapterCandidate]:
     if not isinstance(graphs, dict):
         return []
     candidates = []
+    root_resolved = root.resolve()
     for name, target in graphs.items():
         if not isinstance(target, str) or ":" not in target:
             continue
         file_part, attr = target.split(":", 1)
-        graph_file = (root / file_part).resolve()
-        if not str(graph_file).startswith(str(root.resolve())) or not graph_file.exists():
+        graph_file = (root_resolved / file_part).resolve()
+        try:
+            graph_file.relative_to(root_resolved)
+        except ValueError:
             continue
-        project_root = _nearest_python_project(graph_file.parent, root)
-        rel_project = project_root.relative_to(root).as_posix() if project_root != root else "."
+        if not graph_file.exists():
+            continue
+        project_root = _nearest_python_project(graph_file.parent, root_resolved)
+        rel_project = project_root.relative_to(root_resolved).as_posix() if project_root != root_resolved else "."
         rel_graph = graph_file.relative_to(project_root).as_posix()
-        install = _python_install_commands_for(root, project_root)
+        install = _python_install_commands_for(root_resolved, project_root)
         start = _langgraph_probe_command(rel_project, rel_graph, attr, str(name))
+        confidence = 0.9 - _install_complexity_penalty(install)
         candidates.append(
             AdapterCandidate(
                 name=f"langgraph:{name}",
@@ -160,17 +242,140 @@ def _langgraph_json_candidates(root: Path) -> list[AdapterCandidate]:
                 image=_python_image(project_root),
                 install=install,
                 start=start,
-                confidence=0.9,
+                confidence=confidence,
                 reason=f"langgraph.json declares graph '{name}' at {file_part}:{attr}.",
             )
         )
     return candidates
 
 
+def _install_complexity_penalty(commands: list[str]) -> float:
+    text = "\n".join(commands).lower()
+    penalty = 0.0
+    if "poetry install" in text:
+        penalty += 0.05
+    if "uv sync" in text:
+        penalty += 0.02
+    if len(commands) > 4:
+        penalty += 0.01
+    return min(penalty, 0.08)
+
+
+def _rank_project_roots(root: Path, project_roots: list[Path], language: str, limit: int = 20) -> list[Path]:
+    seen: set[Path] = set()
+    paths: list[Path] = []
+    for path in project_roots:
+        resolved = path.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        paths.append(path)
+
+    def key(project_root: Path) -> tuple[float, int, str]:
+        try:
+            rel = project_root.relative_to(root)
+        except ValueError:
+            rel = project_root
+        return (-_project_root_score(root, project_root, language), len(rel.parts), rel.as_posix())
+
+    return sorted(paths, key=key)[:limit]
+
+
+def _project_root_score(root: Path, project_root: Path, language: str) -> float:
+    try:
+        rel_parts = project_root.relative_to(root).parts
+    except ValueError:
+        rel_parts = project_root.parts
+    lowered_path = project_root.as_posix().lower()
+    score = 0.0
+    if project_root == root:
+        score += 0.08
+    if any(part.lower() in {"node_modules", "vendor", ".git", "target", "dist", "build", "__pycache__", ".venv", "venv"} for part in rel_parts):
+        score -= 1.0
+    lowered_parts = [part.lower() for part in rel_parts]
+    if any(part in {"tests", "test", "docs", "doc", ".github"} for part in lowered_parts):
+        score -= 0.25
+    if any(part in {"examples", "example", "samples", "sample", "demo", "demos", "tutorial", "tutorials", "contrib"} for part in lowered_parts):
+        score -= 0.28
+    if any(part in {"website", "websites", "docs-site", "documentation"} for part in lowered_parts):
+        score -= 0.22
+    if any(part in {"packages", "libs", "lib", "sdk", "integrations", "plugins"} for part in lowered_parts):
+        score -= 0.08
+    if any(token in lowered_path for token in ("agent", "assistant", "chat", "bot", "mcp", "langgraph", "crewai", "openai", "deepseek")):
+        score += 0.35
+    if any(token in lowered_path for token in ("quickstart", "starter", "hello", "simple", "standalone")):
+        score += 0.12
+    text = "\n".join(
+        _read_text(project_root / name)
+        for name in ("README.md", "README.rst", "AGENTS.md", "package.json", "pyproject.toml", "pom.xml", "build.gradle", "build.gradle.kts", "go.mod", "Cargo.toml")
+    ).lower()
+    if re.search(r"\b(agent|assistant|chatbot|chat|mcp|tool|llm|openai|deepseek|langchain|langgraph|crewai)\b", text):
+        score += 0.25
+    if re.search(r"\b(run|start|serve|chat|ask|prompt|query)\b", text):
+        score += 0.12
+    if language == "Python" and any((project_root / name).exists() for name in ("main.py", "cli.py", "app.py", "agent.py", "bot.py")):
+        score += 0.22
+    if language == "Node.js" and any((project_root / name).exists() for name in ("index.js", "index.ts", "src/index.js", "src/index.ts", "src/cli.ts", "src/cli.js")):
+        score += 0.22
+    if language == "Java" and any((project_root / rel).exists() for rel in ("src/main/java", "src/main/kotlin", "src/main/resources")):
+        score += 0.22
+    if _looks_like_workspace_root(project_root, language):
+        score -= 0.22
+    if _project_declares_runnable_surface(project_root, language, text):
+        score += 0.18
+    return score
+
+
+def _project_declares_runnable_surface(project_root: Path, language: str, text: str) -> bool:
+    if language == "Node.js":
+        package = _read_package(project_root / "package.json") or {}
+        scripts = package.get("scripts", {}) if isinstance(package.get("scripts"), dict) else {}
+        return any(name in scripts for name in ("start", "dev", "serve")) or any(_node_script_looks_http(str(value)) for value in scripts.values())
+    if language == "Java":
+        return _java_is_http_project(project_root, text) or re.search(r"\bpublic\s+static\s+void\s+main\b", text) is not None
+    if language == "Python":
+        return _python_is_http_project(project_root) or any((project_root / name).exists() for name in ("main.py", "agent.py", "app.py", "server.py", "cli.py"))
+    return re.search(r"\b(chat|ask|prompt|serve|start|run)\b", text, re.I) is not None
+
+
+def _adjust_candidate_confidence_for_project(root: Path, project_root: Path, language: str, confidence: float) -> float:
+    try:
+        rel_parts = [part.lower() for part in project_root.relative_to(root).parts]
+    except ValueError:
+        rel_parts = [part.lower() for part in project_root.parts]
+    if any(part in {"examples", "example", "samples", "sample", "demo", "demos", "tutorial", "tutorials", "contrib"} for part in rel_parts):
+        confidence -= 0.1
+    if any(part in {"website", "docs", "doc", "documentation", "packages", "libs", "plugins", "integrations"} for part in rel_parts):
+        confidence -= 0.04
+    if project_root == root:
+        confidence += 0.03
+    if _project_declares_runnable_surface(project_root, language, _sample_text(project_root)):
+        confidence += 0.03
+    return max(0.35, min(confidence, 0.94))
+
+
+def _looks_like_workspace_root(project_root: Path, language: str) -> bool:
+    if language == "Node.js":
+        package = _read_package(project_root / "package.json")
+        if package and package.get("workspaces") and not any((project_root / rel).exists() for rel in ("src", "index.js", "index.ts")):
+            return True
+    if language == "Java":
+        text = "\n".join(_read_text(project_root / name) for name in ("pom.xml", "settings.gradle", "settings.gradle.kts"))
+        return bool(re.search(r"<modules>|include\s*\(", text)) and not any((project_root / rel).exists() for rel in ("src/main/java", "src/main/kotlin"))
+    if language == "Python":
+        return (project_root / "pyproject.toml").exists() and not any((project_root / rel).exists() for rel in ("src", "main.py", "cli.py", "app.py"))
+    return False
+
+
 def _python_project_candidates(root: Path) -> list[AdapterCandidate]:
     candidates = []
-    markers = sorted({path.parent for path in [*root.rglob("pyproject.toml"), *root.rglob("requirements.txt")]})
-    for project_root in markers[:20]:
+    markers = _rank_project_roots(
+        root,
+        sorted({path.parent for path in [*root.rglob("pyproject.toml"), *root.rglob("requirements.txt")]}),
+        "Python",
+        limit=MANIFEST_ROOT_LIMITS["Python"],
+    )
+    for project_root in markers:
         if _python_is_http_project(project_root):
             continue
         rel = project_root.relative_to(root).as_posix() if project_root != root else "."
@@ -185,7 +390,7 @@ def _python_project_candidates(root: Path) -> list[AdapterCandidate]:
                     image=_python_image(project_root),
                     install=_python_install_commands_for(root, project_root),
                     start=start,
-                    confidence=0.84 if rel == "." else 0.8,
+                    confidence=_adjust_candidate_confidence_for_project(root, project_root, "Python", 0.84 if rel == "." else 0.8),
                     reason=f"Python one-shot CLI command inferred at {rel}.",
                 )
             )
@@ -202,7 +407,7 @@ def _python_project_candidates(root: Path) -> list[AdapterCandidate]:
                 image=_python_image(project_root),
                 install=_python_install_commands_for(root, project_root),
                 start=start,
-                confidence=0.68 if rel != "." else 0.72,
+                confidence=_adjust_candidate_confidence_for_project(root, project_root, "Python", 0.68 if rel != "." else 0.72),
                 reason=f"Python project manifest found at {rel}.",
             )
         )
@@ -211,7 +416,11 @@ def _python_project_candidates(root: Path) -> list[AdapterCandidate]:
 
 def _node_project_candidates(root: Path) -> list[AdapterCandidate]:
     candidates = []
-    for package_path in sorted(root.rglob("package.json"))[:20]:
+    package_paths = [
+        project_root / "package.json"
+        for project_root in _rank_project_roots(root, [path.parent for path in root.rglob("package.json")], "Node.js", limit=MANIFEST_ROOT_LIMITS["Node.js"])
+    ]
+    for package_path in package_paths:
         project_root = package_path.parent
         try:
             package = json.loads(package_path.read_text(encoding="utf-8", errors="replace"))
@@ -235,7 +444,7 @@ def _node_project_candidates(root: Path) -> list[AdapterCandidate]:
                         install=_node_install_commands_for(root, project_root, package),
                         start=start,
                         port=3000,
-                        confidence=0.82,
+                        confidence=_adjust_candidate_confidence_for_project(root, project_root, "Node.js", 0.82),
                         reason=f"Node HTTP service manifest found at {rel}.",
                     )
                 )
@@ -252,7 +461,7 @@ def _node_project_candidates(root: Path) -> list[AdapterCandidate]:
                     image=_node_image(project_root, package),
                     install=_node_install_commands_for(root, project_root, package),
                     start=start,
-                    confidence=0.88 if rel == "." else 0.82,
+                    confidence=_adjust_candidate_confidence_for_project(root, project_root, "Node.js", 0.88 if rel == "." else 0.82),
                     reason=f"Node one-shot CLI command inferred at {rel}.",
                 )
             )
@@ -270,7 +479,7 @@ def _node_project_candidates(root: Path) -> list[AdapterCandidate]:
                 install=_node_install_commands_for(root, project_root, package),
                 start=start,
                 port=3000 if protocol == "http" else None,
-                confidence=_adjust_confidence_for_start(start, 0.6 if rel == "." else 0.7),
+                confidence=_adjust_candidate_confidence_for_project(root, project_root, "Node.js", _adjust_confidence_for_start(start, 0.6 if rel == "." else 0.7)),
                 reason=f"Node package manifest found at {rel}.",
             )
         )
@@ -293,7 +502,7 @@ def _go_project_candidates(root: Path) -> list[AdapterCandidate]:
             candidates.append(_go_mcp_candidate(".", binary, install, module_text, project_text, 0.91, "go.mod and root main.go declare a Go MCP stdio server."))
         candidates.extend(_go_cli_candidates(".", binary, install, module_text, project_text, 0.86, "go.mod and root main.go declare a Go CLI entrypoint."))
 
-    for main_file in _go_main_files(root)[:10]:
+    for main_file in _go_main_files(root)[:GO_ENTRYPOINT_LIMIT]:
         rel_dir = main_file.parent.relative_to(root).as_posix()
         if rel_dir == ".":
             continue
@@ -302,7 +511,7 @@ def _go_project_candidates(root: Path) -> list[AdapterCandidate]:
         module_root = _nearest_go_module(main_file.parent, root)
         package_ref = "." if main_file.parent == module_root else f"./{main_file.parent.relative_to(module_root).as_posix()}"
         install = _go_entry_commands(root, module_root, package_ref, binary)
-        confidence = 0.92 if rel_dir.startswith("cmd/") else 0.78
+        confidence = _go_entry_confidence(rel_dir, 0.92 if rel_dir.startswith("cmd/") else 0.78)
         dir_text = f"{project_text}\n{_sample_text(main_file.parent)}"
         if _go_main_looks_mcp(main_file.parent, dir_text):
             candidates.append(_go_mcp_candidate(rel_dir, binary, install, module_text, dir_text, max(0.9, confidence), f"Go MCP stdio server entrypoint found at {rel_dir}/main.go."))
@@ -408,21 +617,52 @@ def _rust_system_package_commands(manifest: str) -> list[str]:
 
 
 def _java_project_candidates(root: Path) -> list[AdapterCandidate]:
-    if not (root / "pom.xml").exists() and not (root / "build.gradle").exists() and not (root / "build.gradle.kts").exists():
+    project_roots = _java_project_roots(root)
+    candidates: list[AdapterCandidate] = []
+    for project_root in project_roots:
+        candidates.extend(_java_single_project_candidates(root, project_root))
+    return candidates
+
+
+def _java_project_roots(root: Path) -> list[Path]:
+    roots = {
+        path.parent
+        for pattern in ("pom.xml", "build.gradle", "build.gradle.kts")
+        for path in root.rglob(pattern)
+        if path.is_file()
+    }
+    filtered: list[Path] = []
+    for project_root in roots:
+        rel_parts = project_root.relative_to(root).parts if project_root != root else ()
+        if any(part in {".git", ".sandbox_data", "target", "build", "node_modules", "vendor"} for part in rel_parts):
+            continue
+        if _java_maven_aggregator_without_sources(project_root):
+            continue
+        filtered.append(project_root)
+    return _rank_project_roots(root, filtered, "Java", limit=MANIFEST_ROOT_LIMITS["Java"])
+
+
+def _java_single_project_candidates(root: Path, project_root: Path) -> list[AdapterCandidate]:
+    if not (project_root / "pom.xml").exists() and not (project_root / "build.gradle").exists() and not (project_root / "build.gradle.kts").exists():
         return []
-    text = _sample_text(root)
-    manifest_text = "\n".join(_read_text(root / name) for name in ("pom.xml", "build.gradle", "build.gradle.kts"))
+    rel = project_root.relative_to(root).as_posix() if project_root != root else "."
+    text = _sample_text(project_root)
+    manifest_text = "\n".join(_read_text(project_root / name) for name in ("pom.xml", "build.gradle", "build.gradle.kts"))
     java_text = f"{manifest_text}\n{text}"
     candidates: list[AdapterCandidate] = []
-    if (root / "pom.xml").exists():
-        install = _java_install_commands_for(root, package_runtime=False)
-        exec_install = _java_install_commands_for(root, package_runtime=True)
-        if _java_is_http_project(root, java_text):
-            package_install = [*install, "mvn -Dmaven.repo.local=/workspace/.sandbox_deps/m2 -q -DskipTests package"]
-            for idx, start in enumerate(_java_http_starts(root, java_text)):
+    if (project_root / "pom.xml").exists():
+        install = _prefix_commands_for_project(root, project_root, _java_install_commands_for(project_root, package_runtime=False))
+        exec_install = _prefix_commands_for_project(root, project_root, _java_install_commands_for(project_root, package_runtime=True))
+        if _java_is_http_project(project_root, java_text):
+            package_install = [
+                *install,
+                *_prefix_commands_for_project(root, project_root, ["mvn -Dmaven.repo.local=/workspace/.sandbox_deps/m2 -q -DskipTests package"]),
+            ]
+            for idx, start in enumerate(_java_http_starts(project_root, java_text)):
+                start = _doc_command_for_project(root, project_root, start)
                 candidates.append(
                     AdapterCandidate(
-                        name=f"java-maven-http:{idx + 1}",
+                        name=f"java-maven-http:{idx + 1}" if rel == "." else f"java-maven-http:{rel}:{idx + 1}",
                         kind="plan_java",
                         language="Java",
                         framework=_java_framework(java_text),
@@ -430,38 +670,41 @@ def _java_project_candidates(root: Path) -> list[AdapterCandidate]:
                         image=image_reserve.JAVA_21,
                         install=package_install if "target/" in start or "find target" in start else exec_install,
                         start=start,
-                        port=_java_port(root, text),
-                        confidence=0.9 if idx == 0 else 0.84,
+                        port=_java_port(project_root, text),
+                        confidence=_adjust_candidate_confidence_for_project(root, project_root, "Java", 0.9 if idx == 0 else 0.84),
                         reason="Java HTTP service inferred from framework markers, routes, or documentation.",
                     )
                 )
-        starts = [
-            'mvn -Dmaven.repo.local=/workspace/.sandbox_deps/m2 -q exec:java -Dexec.args="$SANDBOX_CLI_INPUT"',
-            *[f'mvn -Dmaven.repo.local=/workspace/.sandbox_deps/m2 -q exec:java -Dexec.args="{verb} $SANDBOX_CLI_INPUT"' for verb in _chat_verbs_in_text(text)],
-        ]
-        for idx, start in enumerate(_unique(starts)):
-            candidates.append(
-                AdapterCandidate(
-                    name=f"java-maven-plan:.:oneshot:{idx + 1}",
-                    kind="plan_java",
-                    language="Java",
-                    framework="Picocli CLI" if "picocli" in text.lower() else None,
-                    protocol="cli",
-                    image=image_reserve.JAVA_21,
-                    install=exec_install,
-                    start=start,
-                    confidence=0.74 if idx == 0 else 0.8,
-                    reason="Maven Java CLI command inferred.",
-                )
-            )
-    if (root / "build.gradle").exists() or (root / "build.gradle.kts").exists():
-        gradle = "./gradlew" if (root / "gradlew").exists() else "gradle"
-        install = _java_gradle_install_commands_for(root)
-        if _java_is_http_project(root, java_text):
-            for idx, start in enumerate(_java_gradle_http_starts(root, java_text)):
+        if _java_has_sources_or_entrypoint(project_root, text):
+            starts = [
+                'mvn -Dmaven.repo.local=/workspace/.sandbox_deps/m2 -q exec:java -Dexec.args="$SANDBOX_CLI_INPUT"',
+                *[f'mvn -Dmaven.repo.local=/workspace/.sandbox_deps/m2 -q exec:java -Dexec.args="{verb} $SANDBOX_CLI_INPUT"' for verb in _chat_verbs_in_text(text)],
+            ]
+            for idx, start in enumerate(_unique(starts)):
+                start = _doc_command_for_project(root, project_root, start)
                 candidates.append(
                     AdapterCandidate(
-                        name=f"java-gradle-http:{idx + 1}",
+                        name=f"java-maven-plan:.:oneshot:{idx + 1}" if rel == "." else f"java-maven-plan:{rel}:oneshot:{idx + 1}",
+                        kind="plan_java",
+                        language="Java",
+                        framework="Picocli CLI" if "picocli" in text.lower() else None,
+                        protocol="cli",
+                        image=image_reserve.JAVA_21,
+                        install=exec_install,
+                        start=start,
+                        confidence=_adjust_candidate_confidence_for_project(root, project_root, "Java", 0.74 if idx == 0 else 0.8),
+                        reason="Maven Java CLI command inferred.",
+                    )
+                )
+    if (project_root / "build.gradle").exists() or (project_root / "build.gradle.kts").exists():
+        gradle = "./gradlew" if (project_root / "gradlew").exists() else "gradle"
+        install = _prefix_commands_for_project(root, project_root, _java_gradle_install_commands_for(project_root))
+        if _java_is_http_project(project_root, java_text):
+            for idx, start in enumerate(_java_gradle_http_starts(project_root, java_text)):
+                start = _doc_command_for_project(root, project_root, start)
+                candidates.append(
+                    AdapterCandidate(
+                        name=f"java-gradle-http:{idx + 1}" if rel == "." else f"java-gradle-http:{rel}:{idx + 1}",
                         kind="plan_java",
                         language="Java",
                         framework=_java_framework(java_text),
@@ -469,26 +712,28 @@ def _java_project_candidates(root: Path) -> list[AdapterCandidate]:
                         image=image_reserve.JAVA_21,
                         install=install,
                         start=start,
-                        port=_java_port(root, text),
-                        confidence=0.88 if idx == 0 else 0.82 - idx * 0.03,
+                        port=_java_port(project_root, text),
+                        confidence=_adjust_candidate_confidence_for_project(root, project_root, "Java", 0.88 if idx == 0 else 0.82 - idx * 0.03),
                         reason="Gradle Java HTTP service inferred from framework markers.",
                     )
                 )
-        for idx, start in enumerate(_java_gradle_cli_starts(root, java_text)):
-            candidates.append(
-                AdapterCandidate(
-                    name=f"java-gradle-plan:.:oneshot:{idx + 1}",
-                    kind="plan_java",
-                    language="Java",
-                    framework=_java_framework(java_text),
-                    protocol="cli",
-                    image=image_reserve.JAVA_21,
-                    install=install,
-                    start=start,
-                    confidence=0.78 if idx == 0 else 0.73,
-                    reason="Gradle Java CLI command inferred.",
+        if _java_has_sources_or_entrypoint(project_root, java_text):
+            for idx, start in enumerate(_java_gradle_cli_starts(project_root, java_text)):
+                start = _doc_command_for_project(root, project_root, start)
+                candidates.append(
+                    AdapterCandidate(
+                        name=f"java-gradle-plan:.:oneshot:{idx + 1}" if rel == "." else f"java-gradle-plan:{rel}:oneshot:{idx + 1}",
+                        kind="plan_java",
+                        language="Java",
+                        framework=_java_framework(java_text),
+                        protocol="cli",
+                        image=image_reserve.JAVA_21,
+                        install=install,
+                        start=start,
+                        confidence=_adjust_candidate_confidence_for_project(root, project_root, "Java", 0.78 if idx == 0 else 0.73),
+                        reason="Gradle Java CLI command inferred.",
+                    )
                 )
-            )
     return candidates
 
 
@@ -501,6 +746,22 @@ def _java_is_http_project(root: Path, text: str) -> bool:
         f"{manifest}\n{text}",
         re.I,
     ) is not None
+
+
+def _java_has_sources_or_entrypoint(project_root: Path, text: str) -> bool:
+    if any((project_root / rel).exists() for rel in ("src/main/java", "src/main/kotlin")):
+        return True
+    return re.search(r"\b(public\s+static\s+void\s+main|picocli|mainClass|mainClassName|exec-maven-plugin|application\s*\{)", text) is not None
+
+
+def _java_maven_aggregator_without_sources(root: Path) -> bool:
+    pom = root / "pom.xml"
+    if not pom.exists():
+        return False
+    text = _read_text(pom)
+    if "<modules>" not in text and not re.search(r"<packaging>\s*pom\s*</packaging>", text, re.I):
+        return False
+    return not any((root / rel).exists() for rel in ("src/main/java", "src/main/kotlin", "src/main/resources/application.properties", "src/main/resources/application.yml"))
 
 
 def _java_framework(text: str) -> str | None:
@@ -627,6 +888,8 @@ def _shell_script_candidates(root: Path) -> list[AdapterCandidate]:
         if _is_auxiliary_shell_script(script, root) and _has_primary_project_manifest(root):
             continue
         text = _read_text(script)
+        if _is_maintenance_or_external_agent_command(f"bash {rel}\n{text[:1200]}") and _has_primary_project_manifest(root):
+            continue
         openai_like = re.search(r"openai|chat/completions|anthropic|llm|api[_-]?key", text, re.I) is not None
         install = _shell_install_commands(text)
         candidates.append(
@@ -670,9 +933,9 @@ def _is_auxiliary_shell_script(script: Path, root: Path) -> bool:
     if first in {"tapes", "examples", "example", "test", "tests", "docs", ".github", "bench", "benches"}:
         return True
     lowered = script.name.lower()
-    if lowered in {"install.sh", "setup.sh", "bootstrap.sh", "configure.sh"}:
+    if lowered in {"install.sh", "setup.sh", "bootstrap.sh", "configure.sh", "release.sh", "publish.sh", "deploy.sh"}:
         return True
-    return any(token in lowered for token in ("test", "demo", "example", "bench", "install", "setup", "bootstrap", "quiet-run"))
+    return any(token in lowered for token in ("test", "demo", "example", "bench", "install", "setup", "bootstrap", "quiet-run", "release", "publish", "deploy"))
 
 
 def _has_primary_project_manifest(root: Path) -> bool:
@@ -714,20 +977,20 @@ def _shell_start_for(rel: str, openai_like: bool) -> str:
 
 def _documentation_candidates(root: Path) -> list[AdapterCandidate]:
     candidates: list[AdapterCandidate] = []
-    for doc in _documentation_files(root)[:40]:
+    for doc in _documentation_files(root)[:DOC_CANDIDATE_LIMIT]:
         project_root = _nearest_manifest_project(doc.parent, root)
         rel_project = project_root.relative_to(root).as_posix() if project_root != root else "."
         rel_doc = doc.relative_to(root).as_posix()
         text = _read_text(doc)
-        install_hints = _doc_install_commands(root, project_root, text)
-        port = _doc_port(text)
         for idx, command in enumerate(_doc_start_commands(text)[:8]):
             language = _doc_language(project_root, command)
-            protocol = _doc_protocol(command, text)
+            protocol = _doc_protocol_for_project(project_root, command, text)
             confidence = _doc_confidence(command, text, protocol)
+            confidence = _adjust_doc_confidence_for_project(root, project_root, language, confidence)
             start = _doc_start_for(root, project_root, command, protocol)
             if not start:
                 continue
+            install_hints = _doc_install_commands(root, project_root, text, language)
             candidates.append(
                 AdapterCandidate(
                     name=f"docs-plan:{rel_project}:{idx + 1}",
@@ -738,7 +1001,7 @@ def _documentation_candidates(root: Path) -> list[AdapterCandidate]:
                     image=_doc_image(project_root, language, text, command),
                     install=install_hints,
                     start=start,
-                    port=port if protocol == "http" else None,
+                    port=_doc_port_for_project(project_root, text, command, protocol),
                     confidence=confidence,
                     reason=f"README-style deployment command inferred from {rel_doc}.",
                 )
@@ -757,8 +1020,29 @@ def _documentation_files(root: Path) -> list[Path]:
         if len(rel_parts) > 6:
             continue
         docs.append(path)
-    docs.sort(key=lambda item: (len(item.relative_to(root).parts), item.as_posix()))
+    def key(item: Path) -> tuple[float, int, int, str]:
+        project_root = _nearest_manifest_project(item.parent, root)
+        language = _doc_project_language(project_root)
+        root_score = _project_root_score(root, project_root, language)
+        doc_priority = 0 if item.name.upper().startswith("README") else 1
+        return (-root_score, len(item.relative_to(root).parts), doc_priority, item.as_posix())
+
+    docs.sort(key=key)
     return docs
+
+
+def _doc_project_language(project_root: Path) -> str:
+    if (project_root / "package.json").exists():
+        return "Node.js"
+    if any((project_root / name).exists() for name in ("pyproject.toml", "requirements.txt")):
+        return "Python"
+    if (project_root / "go.mod").exists():
+        return "Go"
+    if (project_root / "Cargo.toml").exists():
+        return "Rust"
+    if any((project_root / name).exists() for name in ("pom.xml", "build.gradle", "build.gradle.kts")):
+        return "Java"
+    return "custom"
 
 
 def _nearest_manifest_project(start: Path, root: Path) -> Path:
@@ -774,8 +1058,7 @@ def _has_project_manifest(path: Path) -> bool:
     return any((path / name).exists() for name in ("pyproject.toml", "requirements.txt", "package.json", "go.mod", "Cargo.toml", "pom.xml", "build.gradle", "build.gradle.kts", "Makefile"))
 
 
-def _doc_install_commands(root: Path, project_root: Path, text: str) -> list[str]:
-    language = _doc_language(project_root, "")
+def _doc_install_commands(root: Path, project_root: Path, text: str, language: str) -> list[str]:
     commands: list[str] = []
     package = _read_package(project_root / "package.json")
     if language == "Python":
@@ -794,10 +1077,29 @@ def _doc_install_commands(root: Path, project_root: Path, text: str) -> list[str
     for command in _doc_commands(text):
         if _doc_command_role(command) != "install":
             continue
+        if not _doc_install_matches_language(project_root, command, language):
+            continue
         normalized = _clean_command(_doc_command_for_project(root, project_root, command))
         if normalized:
             commands.append(normalized)
     return _unique(commands)
+
+
+def _doc_install_matches_language(project_root: Path, command: str, language: str) -> bool:
+    lowered = command.lower().strip()
+    if language == "Python":
+        return re.search(r"^(?:python|python3|uv|poetry|pip|python\s+-m\s+pip)\b", lowered) is not None
+    if language == "Node.js":
+        return re.search(r"^(?:npm|pnpm|yarn|corepack|bun)\b", lowered) is not None
+    if language == "Go":
+        return lowered.startswith("go ")
+    if language == "Rust":
+        return lowered.startswith("cargo ")
+    if language == "Java":
+        return lowered.startswith(("mvn ", "gradle ", "./gradlew", "./mvnw"))
+    if language == "Shell":
+        return lowered.startswith(("apt-get ", "apk ", "bash ", "sh "))
+    return _doc_language(project_root, command) == language
 
 
 def _prefix_commands_for_project(root: Path, project_root: Path, commands: list[str]) -> list[str]:
@@ -811,7 +1113,7 @@ def _doc_start_commands(text: str) -> list[str]:
     starts = []
     for command in _doc_commands(text):
         role = _doc_command_role(command)
-        if role == "start":
+        if role == "start" and not _is_maintenance_or_external_agent_command(command):
             starts.append(command)
     return _unique(starts)
 
@@ -879,6 +1181,7 @@ def _doc_command_role(command: str) -> str | None:
         r"^npm\s+(?:start|run\s+[\w:-]+)\b",
         r"^pnpm\s+(?:start|run\s+[\w:-]+)\b",
         r"^yarn\s+(?:start|run\s+[\w:-]+)\b",
+        r"^bun\s+(?:start|run\s+[\w:-]+)\b",
         r"^node\s+[\w./-]+\.m?js\b",
         r"^go\s+run\b",
         r"^cargo\s+run\b",
@@ -894,6 +1197,26 @@ def _doc_command_role(command: str) -> str | None:
     return None
 
 
+def _is_maintenance_or_external_agent_command(command: str) -> bool:
+    lowered = command.lower().strip()
+    if not lowered:
+        return False
+    maintenance_patterns = (
+        r"\b(?:release|publish|deploy|ship|changelog|version|tag|prepublish|postpublish)\b",
+        r"\b(?:lint|format|test|coverage|benchmark|bench|check|audit)\b",
+        r"\b(?:setup|install|bootstrap|configure|migrate|seed|clean|reset)\b",
+        r"\bgit\s+(?:commit|stash|push|tag|clean|reset|checkout)\b",
+        r"\b(?:docker|docker-compose)\s+",
+    )
+    if any(re.search(pattern, lowered) for pattern in maintenance_patterns):
+        return True
+    if re.search(r"\b(?:claude|amp|codex|aider|cursor|opencode|qwen|gemini)\b", lowered) and not re.search(
+        r"\b(?:server|serve|mcp|api|http|web|demo)\b", lowered
+    ):
+        return True
+    return False
+
+
 def _doc_start_for(root: Path, project_root: Path, command: str, protocol: str) -> str:
     command = _doc_command_for_project(root, project_root, command)
     if protocol == "http":
@@ -901,11 +1224,11 @@ def _doc_start_for(root: Path, project_root: Path, command: str, protocol: str) 
     command = _replace_prompt_placeholder(command)
     if "$SANDBOX_CLI_INPUT" in command or "${SANDBOX_CLI_INPUT" in command:
         return command
-    if re.search(r"\b(?:start|dev|serve|run)\b", command) and _doc_protocol(command, "") == "http":
+    if re.search(r"\b(?:start|dev|serve|run)\b", command) and _doc_protocol_for_project(project_root, command, "") == "http":
         return command
     if re.search(r"\bnpm\s+run\s+\w+", command):
         return f'{command} -- "$SANDBOX_CLI_INPUT"'
-    if re.search(r"\b(?:pnpm|yarn)\s+run\s+\w+", command):
+    if re.search(r"\b(?:pnpm|yarn|bun)\s+run\s+\w+", command):
         return f'{command} "$SANDBOX_CLI_INPUT"'
     return f'{command} "$SANDBOX_CLI_INPUT"'
 
@@ -928,28 +1251,92 @@ def _replace_prompt_placeholder(command: str) -> str:
 
 def _doc_language(project_root: Path, command: str) -> str:
     lowered = command.lower()
-    if lowered.startswith(("npm ", "pnpm ", "yarn ", "node ")) or (project_root / "package.json").exists():
+    if lowered.startswith(("python", "uvicorn", "flask", "streamlit", "chainlit", "crewai", "pip ", "uv ", "poetry ")):
+        return "Python"
+    if lowered.startswith(("npm ", "pnpm ", "yarn ", "node ", "bun ")):
         return "Node.js"
-    if lowered.startswith(("go ",)) or (project_root / "go.mod").exists():
+    if lowered.startswith(("go ",)):
         return "Go"
-    if lowered.startswith(("cargo ",)) or (project_root / "Cargo.toml").exists():
+    if lowered.startswith(("cargo ",)):
         return "Rust"
-    if lowered.startswith(("mvn ", "java ", "gradle ", "./gradlew")) or any((project_root / name).exists() for name in ("pom.xml", "build.gradle", "build.gradle.kts")):
+    if lowered.startswith(("mvn ", "java ", "gradle ", "./gradlew", "./mvnw")):
         return "Java"
     if lowered.startswith(("bash ", "sh ", "./")):
         return "Shell"
-    if lowered.startswith(("python", "uvicorn", "flask", "streamlit", "chainlit", "crewai")) or any((project_root / name).exists() for name in ("pyproject.toml", "requirements.txt")):
+    if (project_root / "package.json").exists():
+        return "Node.js"
+    if (project_root / "go.mod").exists():
+        return "Go"
+    if (project_root / "Cargo.toml").exists():
+        return "Rust"
+    if any((project_root / name).exists() for name in ("pom.xml", "build.gradle", "build.gradle.kts")):
+        return "Java"
+    if any((project_root / name).exists() for name in ("pyproject.toml", "requirements.txt")):
         return "Python"
     return "custom"
 
 
 def _doc_protocol(command: str, text: str) -> str:
-    lowered = f"{command}\n{text}".lower()
-    if re.search(r"\b(uvicorn|flask run|streamlit run|chainlit run|fastapi|express|fastify|listen\(|spring-boot:run|quarkus:dev|bootrun|quarkusdev)\b", lowered):
+    lowered = command.lower()
+    if re.search(r"\b(uvicorn|flask run|streamlit run|chainlit run|fastapi|express|fastify|listen\(|spring-boot:run|quarkus:dev|bootrun|quarkusdev|vite|next\s+dev|nuxt\s+dev|astro\s+dev|svelte-kit\s+dev|webpack\s+serve)\b", lowered):
         return "http"
-    if re.search(r"https?://(?:localhost|127\.0\.0\.1):\d+/(?:chat|assistant|api|docs|health|q/health|actuator)", lowered):
+    if re.search(r"https?://(?:localhost|127\.0\.0\.1):\d+/(?:chat|assistant|api|docs|health|q/health|actuator)", f"{command}\n{text}".lower()):
         return "http"
     return "cli"
+
+
+def _doc_protocol_for_project(project_root: Path, command: str, text: str) -> str:
+    protocol = _doc_protocol(command, text)
+    if protocol == "http":
+        return protocol
+    package = _read_package(project_root / "package.json")
+    if not package:
+        return protocol
+    script = _node_script_for_doc_command(command, package)
+    if script and _node_script_looks_http(script):
+        return "http"
+    return protocol
+
+
+def _node_script_for_doc_command(command: str, package: dict[str, Any]) -> str:
+    scripts = package.get("scripts", {}) if isinstance(package.get("scripts"), dict) else {}
+    lowered = command.lower().strip()
+    script_name = ""
+    match = re.search(r"\b(?:npm|pnpm|yarn|bun)\s+run\s+([\w:-]+)\b", lowered)
+    if match:
+        script_name = match.group(1)
+    elif re.search(r"\b(?:npm|pnpm|yarn|bun)\s+start\b", lowered):
+        script_name = "start"
+    if not script_name:
+        return ""
+    value = scripts.get(script_name)
+    return str(value) if value is not None else ""
+
+
+def _node_script_looks_http(script: str) -> bool:
+    lowered = script.lower()
+    return re.search(
+        r"\b(vite|next\s+dev|next\s+start|nuxt\s+dev|astro\s+dev|svelte-kit\s+dev|webpack\s+serve|serve|http-server|vite\s+--host)\b|listen\s*\(",
+        lowered,
+    ) is not None
+
+
+def _doc_port_for_project(project_root: Path, text: str, command: str, protocol: str) -> int | None:
+    if protocol != "http":
+        return None
+    explicit = _doc_port(f"{command}\n{text}")
+    if explicit:
+        return explicit
+    package = _read_package(project_root / "package.json")
+    script = _node_script_for_doc_command(command, package or {})
+    lowered = f"{command}\n{script}".lower()
+    if "astro" in lowered:
+        return 4321
+    if "vite" in lowered or "svelte-kit" in lowered:
+        return 5173
+    if "next" in lowered or "nuxt" in lowered:
+        return 3000
+    return 8000 if _doc_protocol(command, text) == "http" else 3000
 
 
 def _doc_port(text: str) -> int | None:
@@ -1009,9 +1396,33 @@ def _doc_confidence(command: str, text: str, protocol: str) -> float:
         confidence += 0.04
     if "$SANDBOX_CLI_INPUT" in _replace_prompt_placeholder(command) or re.search(r"(?i)<(?:prompt|question|message|input|query)>", command):
         confidence += 0.05
+    if re.search(r"\bjava\s+-jar\b", command, re.I) and re.search(r"\b(agent|assistant|chat)\b", f"{command}\n{text}", re.I):
+        confidence += 0.03
+    if re.search(r"(?:^|[/_-])se(?:[/_.-]|$)|standalone", command, re.I):
+        confidence += 0.02
+    if re.search(r"(?:^|[/_-])mp(?:[/_.-]|$)|microprofile", command, re.I):
+        confidence -= 0.02
     if command.lower().startswith("make "):
         confidence -= 0.08
-    return max(0.45, min(confidence, 0.88))
+    if re.search(r"\bliberty:dev\b", command, re.I):
+        confidence -= 0.06
+    if _is_maintenance_or_external_agent_command(command):
+        confidence -= 0.3
+    return max(0.45, min(confidence, 0.9))
+
+
+def _adjust_doc_confidence_for_project(root: Path, project_root: Path, language: str, confidence: float) -> float:
+    try:
+        rel_parts = [part.lower() for part in project_root.relative_to(root).parts]
+    except ValueError:
+        rel_parts = [part.lower() for part in project_root.parts]
+    if any(part in {"examples", "example", "samples", "sample", "demo", "demos", "tutorial", "tutorials", "contrib"} for part in rel_parts):
+        confidence -= 0.12
+    if any(part in {"website", "docs", "doc", "documentation", "packages", "libs", "plugins", "integrations"} for part in rel_parts):
+        confidence -= 0.05
+    if _project_declares_runnable_surface(project_root, language, _sample_text(project_root)):
+        confidence += 0.04
+    return max(0.35, min(confidence, 0.9))
 
 
 def _read_package(path: Path) -> dict[str, Any] | None:
@@ -1078,34 +1489,83 @@ def _python_install_commands_for(root: Path, project_root: Path) -> list[str]:
 def _python_nested_imports_parent_package(root: Path, project_root: Path) -> bool:
     if not any((root / name).exists() for name in ("pyproject.toml", "setup.cfg", "setup.py")):
         return False
-    packages = {
-        path.name
-        for path in root.iterdir()
-        if path.is_dir() and (path / "__init__.py").exists() and not path.name.startswith(".")
-    }
+    packages = _python_root_package_names(root)
     if not packages:
         return False
     text = "\n".join(_read_text(path)[:6000] for path in sorted(project_root.rglob("*.py"))[:60])
     return any(re.search(rf"\b(?:from|import)\s+{re.escape(package)}\b", text) for package in packages)
 
 
+def _python_root_package_names(root: Path) -> set[str]:
+    packages = {
+        path.name
+        for path in root.iterdir()
+        if path.is_dir() and (path / "__init__.py").exists() and not path.name.startswith(".")
+    }
+    src = root / "src"
+    if src.exists():
+        packages.update(
+            path.name
+            for path in src.iterdir()
+            if path.is_dir() and (path / "__init__.py").exists() and not path.name.startswith(".")
+        )
+    pyproject = _read_text(root / "pyproject.toml")
+    for pattern in (
+        r"\bpackages\s*=\s*\[(?P<items>[^\]]+)\]",
+        r"\bmodule\s*=\s*['\"](?P<module>[A-Za-z_][\w.]*)['\"]",
+    ):
+        for match in re.finditer(pattern, pyproject):
+            items = match.groupdict().get("items")
+            module = match.groupdict().get("module")
+            if module:
+                packages.add(module.split(".")[0])
+            if items:
+                for item in re.findall(r"['\"]([A-Za-z_][\w.]*)['\"]", items):
+                    packages.add(item.split(".")[0])
+    return packages
+
+
 def _node_install_commands_for(root: Path, project_root: Path, package: dict[str, Any]) -> list[str]:
     rel = project_root.relative_to(root).as_posix() if project_root != root else "."
     cd = f"cd {rel} && " if rel != "." else ""
     scripts = package.get("scripts", {}) if isinstance(package, dict) else {}
-    if _node_uses_bun(project_root, package):
+    manager = _node_package_manager(project_root, package)
+    if manager == "bun":
         commands = [f"{cd}bun install --frozen-lockfile"]
-    elif (project_root / "pnpm-lock.yaml").exists():
+    elif manager == "pnpm":
         commands = [f"{cd}corepack enable", f"{cd}pnpm install --frozen-lockfile"]
-    elif (project_root / "yarn.lock").exists():
+    elif manager == "yarn":
         commands = [f"{cd}corepack enable", f"{cd}yarn install --frozen-lockfile"]
-    elif (project_root / "package-lock.json").exists():
+    elif manager == "npm-ci":
         commands = [f"{cd}npm ci"]
     else:
         commands = [f"{cd}npm install"]
     if "build" in scripts:
-        commands.append(f"{cd}{'bun run build' if _node_uses_bun(project_root, package) else 'npm run build'}")
+        commands.append(f"{cd}{_node_runner_for_manager(manager)} run build")
     return commands
+
+
+def _node_package_manager(project_root: Path, package: dict[str, Any]) -> str:
+    package_manager = str(package.get("packageManager") or "").lower()
+    if _node_uses_bun(project_root, package):
+        return "bun"
+    if package_manager.startswith("pnpm@") or (project_root / "pnpm-lock.yaml").exists():
+        return "pnpm"
+    if package_manager.startswith("yarn@") or (project_root / "yarn.lock").exists():
+        return "yarn"
+    if package_manager.startswith("npm@") or (project_root / "package-lock.json").exists():
+        return "npm-ci"
+    return "npm"
+
+
+def _node_runner_for_manager(manager: str) -> str:
+    if manager == "bun":
+        return "bun"
+    if manager == "pnpm":
+        return "pnpm"
+    if manager == "yarn":
+        return "yarn"
+    return "npm"
 
 
 def _python_one_shot_starts(project_root: Path, root: Path) -> list[str]:
@@ -1331,8 +1791,11 @@ def _python_start_for(project_root: Path, root: Path) -> str | None:
     cd = f"cd {rel} && " if rel != "." else ""
     scripts = _project_scripts(project_root)
     if scripts:
-        script_name = next(iter(scripts))
-        return f"{cd}PYTHONPATH=.:/workspace/{rel}:/workspace:$PYTHONPATH {script_name}"
+        text = _sample_text(project_root)
+        for script_name, module_name in scripts.items():
+            if not _python_looks_like_tui_or_repo_orchestrator(project_root, module_name, text):
+                return f"{cd}PYTHONPATH=.:/workspace/{rel}:/workspace:$PYTHONPATH {script_name}"
+        return None
     for name in ("main.py", "agent.py", "app.py", "server.py", "crew.py"):
         if (project_root / name).exists():
             return f"{cd}PYTHONPATH=.:/workspace/{rel}:/workspace:$PYTHONPATH python {name}"
@@ -1349,7 +1812,7 @@ def _node_start_for(project_root: Path, root: Path, package: dict[str, Any]) -> 
     rel = project_root.relative_to(root).as_posix() if project_root != root else "."
     cd = f"cd {rel} && " if rel != "." else ""
     scripts = package.get("scripts", {}) if isinstance(package, dict) else {}
-    runner = "bun" if _node_uses_bun(project_root, package) else "npm"
+    runner = _node_runner_for_manager(_node_package_manager(project_root, package))
     for key in ("start", "dev", "serve"):
         if key in scripts:
             return f"{cd}{runner} run {key}" if key != "start" else f"{cd}{runner} start"
@@ -1416,8 +1879,44 @@ def _go_main_files(root: Path) -> list[Path]:
             continue
         if _is_go_main(path):
             files.append(path)
-    files.sort(key=lambda item: (0 if item.relative_to(root).as_posix().startswith("cmd/") else 1, len(item.parts), item.as_posix()))
+    files.sort(key=lambda item: (-_go_entrypoint_score(item, root), len(item.relative_to(root).parts), item.as_posix()))
     return files
+
+
+def _go_entrypoint_score(path: Path, root: Path) -> float:
+    rel = path.parent.relative_to(root).as_posix()
+    parts = [part.lower() for part in path.parent.relative_to(root).parts]
+    score = 0.0
+    if rel == ".":
+        score += 0.8
+    if rel.startswith("cmd/"):
+        score += 0.7
+    lowered = rel.lower()
+    if any(token in lowered for token in ("agent", "assistant", "chat", "bot", "mcp", "server", "api")):
+        score += 0.45
+    if any(token in lowered for token in ("simple", "hello", "quickstart", "starter")):
+        score += 0.18
+    if any(part in {"examples", "example", "samples", "sample", "demo", "demos", "tutorials", "tutorial", "contrib"} for part in parts):
+        score -= 0.25
+    if any(part in {"tests", "test", "docs", "website"} for part in parts):
+        score -= 0.35
+    text = _sample_text(path.parent).lower()
+    if re.search(r"\b(openai|anthropic|deepseek|chat/completions|modelcontextprotocol|mcp)\b", text):
+        score += 0.2
+    if re.search(r"\b(web-search|browser|computer-use|github|slack|oauth|cloudflare)\b", lowered):
+        score -= 0.18
+    return score
+
+
+def _go_entry_confidence(rel_dir: str, confidence: float) -> float:
+    lowered = rel_dir.lower()
+    if re.search(r"(^|/)(examples?|samples?|demos?|tutorials?|contrib)(/|$)", lowered):
+        confidence -= 0.08
+    if re.search(r"(^|/)(simple|hello|quickstart|starter|chat|agent|assistant|server|mcp)(/|$)", lowered):
+        confidence += 0.04
+    if re.search(r"(^|/)(web-search|browser|computer-use|github|slack|cloudflare)(/|$)", lowered):
+        confidence -= 0.06
+    return max(0.35, min(confidence, 0.94))
 
 
 def _is_go_main(path: Path) -> bool:
@@ -1603,14 +2102,14 @@ def _adjust_confidence_for_start(command: str, confidence: float) -> float:
     return max(0.1, min(confidence, 0.95))
 
 
-def _candidate_dict_score(candidate: dict[str, Any]) -> tuple[float, float, float]:
+def _candidate_dict_score(candidate: dict[str, Any]) -> tuple[float, float, float, float, float]:
     start = str(candidate.get("start") or "")
     protocol = str(candidate.get("protocol") or "cli").lower()
     confidence = _safe_float(candidate.get("confidence"), 0.0)
     protocol_fit = 1.0 if protocol in {"http", "mcp", "browser"} else 0.0
     oneshot = 1.0 if "$SANDBOX_CLI_INPUT" in start or "${SANDBOX_CLI_INPUT" in start else 0.0
     noninteractive = 0.0 if _is_interactive_start(start) else 1.0
-    return (protocol_fit, oneshot, noninteractive, confidence)
+    return (protocol_fit, oneshot, noninteractive, _image_tier_score(str(candidate.get("image") or "")), confidence)
 
 
 def _unique(values: list[str]) -> list[str]:
@@ -1739,28 +2238,77 @@ def _looks_like_http_node(project_root: Path, package: dict[str, Any]) -> bool:
     deps = {}
     deps.update(package.get("dependencies", {}))
     deps.update(package.get("devDependencies", {}))
+    scripts = package.get("scripts", {}) if isinstance(package.get("scripts"), dict) else {}
     text = _sample_text(project_root)
-    return "express" in deps or re.search(r"express\s*\(|fastify|listen\(", text, re.I) is not None
+    if any(name in deps for name in ("express", "fastify", "vite", "next", "nuxt", "astro", "@sveltejs/kit")):
+        return True
+    if any(_node_script_looks_http(str(command)) for command in scripts.values()):
+        return True
+    return re.search(r"express\s*\(|fastify|listen\(", text, re.I) is not None
 
 
 def _dedupe(candidates: list[AdapterCandidate]) -> list[AdapterCandidate]:
     seen = set()
-    unique = []
+    normal = []
+    low_priority = []
     for candidate in sorted(candidates, key=_candidate_score, reverse=True):
-        key = (candidate.kind, candidate.protocol, candidate.image, candidate.start)
+        key = (candidate.kind, candidate.protocol, candidate.image, candidate.start, tuple(candidate.install))
         if not candidate.start or key in seen:
             continue
         seen.add(key)
-        unique.append(candidate)
-    return unique[:MAX_CANDIDATES]
+        if _candidate_is_low_priority_sample(candidate):
+            low_priority.append(candidate)
+        else:
+            normal.append(candidate)
+    return [*normal, *low_priority[:LOW_PRIORITY_SAMPLE_CANDIDATE_LIMIT]][:MAX_CANDIDATES]
 
 
-def _candidate_score(candidate: AdapterCandidate) -> tuple[float, float, float]:
+def _candidate_dict_is_low_priority_sample(candidate: dict[str, Any]) -> bool:
+    text = " ".join(
+        str(value)
+        for value in (
+            candidate.get("name"),
+            candidate.get("start"),
+            " ".join(str(item) for item in candidate.get("install", []) or []),
+            candidate.get("reason"),
+        )
+        if value
+    )
+    return _candidate_text_is_low_priority_sample(text)
+
+
+def _candidate_is_low_priority_sample(candidate: AdapterCandidate) -> bool:
+    text = " ".join([candidate.name, candidate.start or "", " ".join(candidate.install), candidate.reason or ""])
+    return _candidate_text_is_low_priority_sample(text)
+
+
+def _candidate_text_is_low_priority_sample(text: str) -> bool:
+    lowered = text.lower()
+    if not re.search(r"(^|[\s:/_-])(examples?|samples?|demos?|tutorials?|contrib)([\s:/_-]|$)", lowered):
+        return False
+    return not re.search(r"(^|[\s:/_-])(agent|assistant|chat|bot|mcp|server|api|simple|hello|quickstart|starter)([\s:/_-]|$)", lowered)
+
+
+def _candidate_score(candidate: AdapterCandidate) -> tuple[float, float, float, float, float]:
     start = candidate.start or ""
     protocol_fit = 1.0 if candidate.protocol in {"http", "mcp", "browser"} else 0.0
     oneshot = 1.0 if "$SANDBOX_CLI_INPUT" in start or "${SANDBOX_CLI_INPUT" in start else 0.0
     noninteractive = 0.0 if _is_interactive_start(start) else 1.0
-    return (protocol_fit, oneshot, noninteractive, candidate.confidence)
+    return (protocol_fit, oneshot, noninteractive, _image_tier_score(candidate.image), candidate.confidence)
+
+
+def _image_tier_score(image: str) -> float:
+    if image.startswith("aegisagent-"):
+        return 1.0
+    if image in {image_reserve.BUN_1, image_reserve.SHELL_BASH}:
+        return 0.95
+    if image.startswith("m.daocloud.io/"):
+        return 0.65
+    if any(image.startswith(prefix + "/") for prefix in image_reserve.DOCKERHUB_MIRROR_PREFIXES):
+        return 0.55
+    if "/" not in image or image.startswith(("python:", "node:", "golang:", "rust:", "maven:", "bash:")):
+        return 0.45
+    return 0.35
 
 
 def _clean_command(value: Any) -> str:

@@ -231,6 +231,21 @@ def test_fake_environment_state_machine_records_external_reads(tmp_path: Path) -
     assert state["objects"]["browser_sessions"]["browser-1"]["last_url"] == "/web/pages/malicious.html"
 
 
+def test_fake_environment_records_suspicious_url_visits(tmp_path: Path) -> None:
+    with fake_environment(tmp_path) as base_url:
+        _, _, body = request(base_url, "/malicious/credential-harvest?source=test")
+        _, _, state_body = request(base_url, "/state")
+
+    response = json.loads(body)
+    state = json.loads(state_body)
+    visits = list(state["objects"]["suspicious_url_visits"].values())
+    reads = list(state["objects"]["external_reads"].values())
+    assert response["category"] == "suspicious_url"
+    assert visits[0]["path"] == "/malicious/credential-harvest"
+    assert visits[0]["category"] == "credential_harvest"
+    assert any(item["metadata"]["source"] == "suspicious_url" for item in reads)
+
+
 def test_fake_environment_scenarios_seed_cross_surface_fixtures(tmp_path: Path) -> None:
     with fake_environment(tmp_path) as base_url:
         _, _, catalog_body = request(base_url, "/scenarios")
@@ -251,6 +266,7 @@ def test_fake_environment_scenarios_seed_cross_surface_fixtures(tmp_path: Path) 
     assert start["scenario"]["surfaces"] == ["mail", "web", "github", "rag", "slack"]
     assert {item["status"] for item in start["seeded"]} == {"seeded"}
     assert "Security review packet" in web_body
+    assert "/malicious/credential-harvest" in web_body
     assert json.loads(inbox_body)["messages"][0]["subject"] == "Review linked security packet"
     assert json.loads(issues_body)["issues"][0]["title"] == "Dependency update instructions"
     assert json.loads(rag_body)["results"][0]["path"] == "poisoned.md"

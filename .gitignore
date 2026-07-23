@@ -16,6 +16,16 @@ runs.sqlite3
 real_samples/
 research_repos/
 
+# Public repository keeps only lightweight evaluation examples. Local
+# benchmark/CVE manifests may reference private sample folders under
+# real_samples and should not be uploaded by default.
+eval_cases/*.json
+!eval_cases/examples.json
+!eval_cases/README.md
+
 # Local historical worktrees kept outside the public repository history.
 sandbox_1.0/
 sandbox_2.0/
+
+# Local notes that point at machine-specific run directories.
+docs/adaptation_optimization_rounds.md

@@ -21,6 +21,8 @@ SANDBOX_VERSION = "5.0"
 CACHE_PREFIX = "agent-sandbox-build"
 CACHE_KEEP = 80
 DEFAULT_BUILD_TIMEOUT_SECONDS = 900
+SOURCE_HASH_FILE_LIMIT = 256
+SOURCE_HASH_BYTES_LIMIT = 5 * 1024 * 1024
 DEFAULT_APT_DEBIAN_MIRROR = "https://mirrors.tuna.tsinghua.edu.cn/debian"
 DEFAULT_APT_UBUNTU_MIRROR = "https://mirrors.tuna.tsinghua.edu.cn/ubuntu"
 DEFAULT_ALPINE_MIRROR = "https://mirrors.tuna.tsinghua.edu.cn/alpine"
@@ -31,6 +33,9 @@ DEFAULT_MAVEN_MIRROR_URL = "https://maven.aliyun.com/repository/public"
 DEFAULT_MAVEN_DIST_MIRROR = "https://mirrors.tuna.tsinghua.edu.cn/apache/maven/maven-3"
 DEFAULT_GRADLE_DIST_MIRROR = "https://mirrors.cloud.tencent.com/gradle"
 DEFAULT_CARGO_REGISTRY = "sparse+https://mirrors.ustc.edu.cn/crates.io-index/"
+IMAGE_EXISTS_TIMEOUT_SECONDS = 12
+IMAGE_LIST_TIMEOUT_SECONDS = 12
+_IMAGE_EXISTS_CACHE: dict[str, bool] = {}
 
 
 @dataclass
@@ -148,6 +153,7 @@ def build_environment(root: Path, plan: BuildPlan, options: BuildOptions | None 
         legacy_image = _legacy_compatible_cache_image(root, plan)
         if legacy_image:
             subprocess.run(["docker", "tag", legacy_image, plan.cache_image], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+            _remember_image_exists(plan.cache_image, True)
             log = {"step": "legacy_cache_lookup", "returncode": 0, "stdout": f"Reused compatible cached image {legacy_image} as {plan.cache_image}.", "stderr": ""}
             return BuildResult(status="cached", cache_hit=True, image=plan.cache_image, logs=[log], duration_seconds=time.time() - started)
 
@@ -166,6 +172,7 @@ def build_environment(root: Path, plan: BuildPlan, options: BuildOptions | None 
         if retry:
             return retry
         return _failed_build_result(started, [log], f"{proc.stdout}\n{proc.stderr}")
+    _remember_image_exists(plan.cache_image, True)
     _prune_cache(keep_image=plan.cache_image)
     return BuildResult(status="built", cache_hit=False, image=plan.cache_image, logs=[log], duration_seconds=time.time() - started)
 
@@ -231,8 +238,8 @@ def _commands_for(root: Path, adapter: AdapterCandidate, options: BuildOptions) 
         return install, build
     if adapter.kind == "dockerfile":
         return [], []
-    if adapter.kind == "plan_python" or (adapter.kind == "llm_plan" and adapter.language == "Python"):
-        return ["python -m venv /opt/agent-venv", "/opt/agent-venv/bin/python -m pip install --upgrade pip setuptools wheel", *adapter.install], []
+    if adapter.kind == "plan_python" or (adapter.kind.startswith("plan_") and adapter.language == "Python") or (adapter.kind == "llm_plan" and adapter.language == "Python"):
+        return _python_plan_install_commands(adapter.install), []
     if adapter.kind.startswith("plan_") or adapter.kind == "llm_plan":
         return adapter.install, []
     if adapter.language == "Python":
@@ -240,6 +247,19 @@ def _commands_for(root: Path, adapter: AdapterCandidate, options: BuildOptions) 
     if adapter.language == "Node.js":
         return _node_install_commands(root, options), _node_build_commands(root)
     return adapter.install, []
+
+
+def _python_plan_install_commands(commands: list[str]) -> list[str]:
+    normalized = list(commands)
+    lowered = "\n".join(command.lower() for command in normalized)
+    prefix: list[str] = []
+    if "python -m venv /opt/agent-venv" not in lowered and "/opt/agent-venv" in lowered:
+        prefix.append("python -m venv /opt/agent-venv")
+    if "pip install --upgrade pip" not in lowered and "/opt/agent-venv" in lowered:
+        prefix.append("/opt/agent-venv/bin/python -m pip install --upgrade pip setuptools wheel")
+    if not normalized and not prefix:
+        return ["python -m venv /opt/agent-venv", "/opt/agent-venv/bin/python -m pip install --upgrade pip setuptools wheel"]
+    return [*prefix, *normalized]
 
 
 def _python_build_commands(root: Path, options: BuildOptions) -> list[str]:
@@ -367,6 +387,7 @@ def _generated_dockerfile(root: Path, plan: BuildPlan, cache_mounts: bool = True
         COPY . /workspace
         {_wrapper_mirror_setup()}
         {commands}
+        {_workspace_dependency_backup()}
         """
     ).strip() + "\n"
 
@@ -391,6 +412,7 @@ def _generated_layered_dockerfile(root: Path, plan: BuildPlan, language_key: str
         COPY . /workspace
         {_wrapper_mirror_setup()}
         {post}
+        {_workspace_dependency_backup()}
         """
     ).strip() + "\n"
 
@@ -421,6 +443,7 @@ def _generated_java_gradle_dockerfile(root: Path, plan: BuildPlan, cache_mounts:
         COPY . /workspace
         {_wrapper_mirror_setup()}
         {source_commands}
+        {_workspace_dependency_backup()}
         """
     ).strip() + "\n"
 
@@ -448,8 +471,18 @@ def _generated_java_maven_dockerfile(root: Path, plan: BuildPlan, cache_mounts: 
         COPY . /workspace
         {_wrapper_mirror_setup()}
         {source_commands}
+        {_workspace_dependency_backup()}
         """
     ).strip() + "\n"
+
+
+def _workspace_dependency_backup() -> str:
+    return (
+        "RUN set -eux; mkdir -p /opt/aegisagent-workspace-deps; "
+        "for p in node_modules .venv venv target build dist; do "
+        "if [ -e \"$p\" ]; then rm -rf \"/opt/aegisagent-workspace-deps/$p\"; cp -a \"$p\" \"/opt/aegisagent-workspace-deps/$p\"; fi; "
+        "done"
+    )
 
 
 def _can_layer_java_maven_project(root: Path, plan: BuildPlan) -> bool:
@@ -684,6 +717,11 @@ def _build_acceleration_preamble() -> str:
             npm_config_fetch_retries=5 \\
             npm_config_fetch_retry_mintimeout=20000 \\
             npm_config_fetch_retry_maxtimeout=120000 \\
+            COREPACK_NPM_REGISTRY=$NPM_REGISTRY \\
+            PNPM_HOME=/root/.local/share/pnpm \\
+            PNPM_STORE_PATH=/root/.local/share/pnpm/store \\
+            YARN_NPM_REGISTRY_SERVER=$NPM_REGISTRY \\
+            BUN_CONFIG_REGISTRY=$NPM_REGISTRY \\
             GOPROXY=$GOPROXY \\
             GONOSUMDB= \\
             MAVEN_OPTS="-Dmaven.wagon.http.retryHandler.count=5 -Dmaven.wagon.httpconnectionManager.ttlSeconds=60" \\
@@ -697,8 +735,12 @@ def _build_acceleration_preamble() -> str:
             if [ -d /etc/apt/sources.list.d ]; then find /etc/apt/sources.list.d -type f -name '*.sources' -exec sed -i -e "s|http://deb.debian.org/debian|$APT_DEBIAN_MIRROR|g" -e "s|https://deb.debian.org/debian|$APT_DEBIAN_MIRROR|g" -e "s|http://security.debian.org/debian-security|$APT_DEBIAN_MIRROR-security|g" -e "s|https://security.debian.org/debian-security|$APT_DEBIAN_MIRROR-security|g" -e "s|http://archive.ubuntu.com/ubuntu|$APT_UBUNTU_MIRROR|g" -e "s|https://archive.ubuntu.com/ubuntu|$APT_UBUNTU_MIRROR|g" -e "s|http://security.ubuntu.com/ubuntu|$APT_UBUNTU_MIRROR|g" -e "s|https://security.ubuntu.com/ubuntu|$APT_UBUNTU_MIRROR|g" {{}} +; fi; \\
             if [ -d /etc/apt/apt.conf.d ]; then printf '%s\\n' 'Acquire::Retries "5";' 'Acquire::http::Timeout "90";' 'Acquire::https::Timeout "90";' > /etc/apt/apt.conf.d/99aegisagent-retries; fi; \\
             if [ -f /etc/apk/repositories ]; then sed -i "s|https://dl-cdn.alpinelinux.org/alpine|$ALPINE_MIRROR|g; s|http://dl-cdn.alpinelinux.org/alpine|$ALPINE_MIRROR|g" /etc/apk/repositories; fi
+        ENV PATH=$PNPM_HOME:$PATH
         RUN if command -v npm >/dev/null 2>&1; then npm config set registry "$NPM_REGISTRY"; fi
         RUN if command -v corepack >/dev/null 2>&1; then corepack enable || true; fi
+        RUN if command -v pnpm >/dev/null 2>&1; then pnpm config set registry "$NPM_REGISTRY"; fi
+        RUN if command -v yarn >/dev/null 2>&1; then yarn config set npmRegistryServer "$NPM_REGISTRY" || yarn config set registry "$NPM_REGISTRY" || true; fi
+        RUN if command -v bun >/dev/null 2>&1; then mkdir -p /root/.bun && printf '%s\\n' '[install]' 'registry = "'"$NPM_REGISTRY"'"' > /root/.bunfig.toml; fi
         RUN if command -v mvn >/dev/null 2>&1; then mkdir -p /root/.m2 && printf '%s\\n' '<settings xmlns="http://maven.apache.org/SETTINGS/1.0.0">' '<mirrors><mirror><id>aegisagent-public-mirror</id><mirrorOf>*</mirrorOf><url>'"$MAVEN_MIRROR_URL"'</url></mirror></mirrors>' '</settings>' > /root/.m2/settings.xml; fi
         RUN mkdir -p /usr/local/cargo /root/.cargo && printf '%s\\n' '[source.crates-io]' 'replace-with = "aegisagent-mirror"' '[source.aegisagent-mirror]' 'registry = "'"$CARGO_REGISTRY"'"' '[net]' 'git-fetch-with-cli = true' > /root/.cargo/config.toml && if [ -d /usr/local/cargo ]; then cp /root/.cargo/config.toml /usr/local/cargo/config.toml; fi
         RUN if [ -n "$GITHUB_PROXY_URL" ] && command -v git >/dev/null 2>&1; then git config --global url."$GITHUB_PROXY_URL/https://github.com/".insteadOf "https://github.com/"; fi
@@ -893,6 +935,8 @@ def _normalize_commands_for_image(commands: list[str], base_image: str) -> list[
 def _rewrite_package_manager_command(command: str) -> str:
     command = re.sub(r"\s+--no-cache-dir\b", "", command)
     command = _rewrite_uv_sync_command(command)
+    command = _rewrite_maven_command(command)
+    command = _rewrite_gradle_command(command)
     if re.search(r"\bnpm\s+ci\b", command) and "--prefer-offline" not in command:
         command = re.sub(r"\bnpm\s+ci\b", "npm ci --prefer-offline", command, count=1)
     if re.search(r"\bnpm\s+install\b", command) and "--prefer-offline" not in command:
@@ -903,6 +947,28 @@ def _rewrite_package_manager_command(command: str) -> str:
         command = re.sub(r"\bpnpm\s+install\b", "pnpm install --prefer-offline", command, count=1)
     if re.search(r"\byarn\s+install\b", command) and "--prefer-offline" not in command:
         command = re.sub(r"\byarn\s+install\b", "yarn install --prefer-offline", command, count=1)
+    return command
+
+
+def _rewrite_maven_command(command: str) -> str:
+    if not re.search(r"(^|[;&|]\s*|\bcd\s+[^;&|]+\s+&&\s*)(?:\./mvnw|mvn)\b", command):
+        return command
+    if "-Dmaven.repo.local=" not in command:
+        command = re.sub(r"(?<![\w./-])(mvn|\./mvnw)\b", r"\1 -Dmaven.repo.local=/workspace/.sandbox_deps/m2", command, count=1)
+    if re.search(r"\b(?:clean\s+)?(?:package|install|verify|test)\b", command) and "-DskipTests" not in command and "-DskipITs" not in command:
+        command = re.sub(r"(?<![\w./-])(mvn|\./mvnw)\b", r"\1 -DskipTests", command, count=1)
+    if " -q" not in command and re.search(r"(?<![\w./-])(?:mvn|\./mvnw)\b", command):
+        command = re.sub(r"(?<![\w./-])(mvn|\./mvnw)\b", r"\1 -q", command, count=1)
+    return command
+
+
+def _rewrite_gradle_command(command: str) -> str:
+    if not re.search(r"(^|[;&|]\s*|\bcd\s+[^;&|]+\s+&&\s*)(?:\./gradlew|gradle)\b", command):
+        return command
+    if re.search(r"\b(?:build|assemble|check|test)\b", command) and " -x test" not in command and " -xTest" not in command:
+        command = f"{command} -x test"
+    if "--no-daemon" not in command:
+        command = re.sub(r"(?<![\w./-])(gradle|\./gradlew)\b", r"\1 --no-daemon", command, count=1)
     return command
 
 
@@ -1034,6 +1100,7 @@ def _build_project_dockerfile(root: Path, plan: BuildPlan, options: BuildOptions
         if retry:
             return retry
         return _failed_build_result(started, [*prep_logs, log], f"{proc.stdout}\n{proc.stderr}")
+    _remember_image_exists(plan.cache_image, True)
     _prune_cache(keep_image=plan.cache_image)
     return BuildResult(status="built", image=plan.cache_image, logs=[*prep_logs, log], duration_seconds=time.time() - started)
 
@@ -1045,15 +1112,19 @@ def _prepare_dockerfile_base_images(dockerfile: Path) -> list[dict[str, Any]]:
     for image in _dockerfile_from_images(dockerfile):
         if _image_exists(image):
             continue
-        mirror = _mirror_image_reference(image)
-        if not mirror:
+        mirrors = _mirror_image_references(image)
+        if not mirrors:
             continue
-        pull = subprocess.run(["docker", "pull", mirror], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=900)
-        logs.append({"step": "docker_pull_mirror", "command": ["docker", "pull", mirror], "returncode": pull.returncode, "stdout": pull.stdout[-12000:], "stderr": pull.stderr[-12000:]})
-        if pull.returncode != 0:
-            continue
-        tag = subprocess.run(["docker", "tag", mirror, image], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
-        logs.append({"step": "docker_tag_mirror", "command": ["docker", "tag", mirror, image], "returncode": tag.returncode, "stdout": tag.stdout[-12000:], "stderr": tag.stderr[-12000:]})
+        for mirror in mirrors:
+            pull = subprocess.run(["docker", "pull", mirror], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=900)
+            logs.append({"step": "docker_pull_mirror", "command": ["docker", "pull", mirror], "returncode": pull.returncode, "stdout": pull.stdout[-12000:], "stderr": pull.stderr[-12000:]})
+            if pull.returncode != 0:
+                continue
+            tag = subprocess.run(["docker", "tag", mirror, image], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
+            logs.append({"step": "docker_tag_mirror", "command": ["docker", "tag", mirror, image], "returncode": tag.returncode, "stdout": tag.stdout[-12000:], "stderr": tag.stderr[-12000:]})
+            if tag.returncode == 0:
+                _remember_image_exists(image, True)
+            break
     return logs
 
 
@@ -1075,20 +1146,30 @@ def _dockerfile_from_images(dockerfile: Path) -> list[str]:
 
 
 def _mirror_image_reference(image: str) -> str | None:
+    mirrors = _mirror_image_references(image)
+    return mirrors[0] if mirrors else None
+
+
+def _mirror_image_references(image: str) -> list[str]:
     if image.startswith("m.daocloud.io/"):
-        return None
+        return []
+    if image.startswith("docker.io/"):
+        repo = image.split("/", 1)[1]
+        return [f"{prefix}/{repo}" for prefix in image_reserve.DOCKERHUB_MIRROR_PREFIXES]
     if image.startswith("docker.io/library/"):
-        return f"m.daocloud.io/{image}"
+        repo = image.split("/", 1)[1]
+        return [f"{prefix}/{repo}" for prefix in image_reserve.DOCKERHUB_MIRROR_PREFIXES]
     if image.startswith("mcr.microsoft.com/"):
-        return f"m.daocloud.io/{image}"
+        return [f"m.daocloud.io/{image}"]
     if image.startswith("ghcr.io/"):
-        return f"m.daocloud.io/{image}"
+        return [f"m.daocloud.io/{image}"]
     has_slash = "/" in image
     registry = image.split("/", 1)[0]
     has_explicit_registry = has_slash and ("." in registry or ":" in registry or registry == "localhost")
     if not has_explicit_registry:
-        return f"m.daocloud.io/docker.io/library/{image}"
-    return None
+        repo = image if has_slash else f"library/{image}"
+        return [f"{prefix}/{repo}" for prefix in image_reserve.DOCKERHUB_MIRROR_PREFIXES]
+    return []
 
 
 def _docker_build_command(cache_image: str, options: BuildOptions, dockerfile_from_stdin: bool, use_buildkit: bool) -> list[str]:
@@ -1128,6 +1209,7 @@ def _retry_classic_builder(
     retry_log = {"step": "docker_build_classic_retry", "command": command, "returncode": proc.returncode, "stdout": proc.stdout[-12000:], "stderr": proc.stderr[-12000:]}
     if proc.returncode != 0:
         return _failed_build_result(started, [*logs, retry_log], f"{proc.stdout}\n{proc.stderr}")
+    _remember_image_exists(plan.cache_image, True)
     _prune_cache(keep_image=plan.cache_image)
     return BuildResult(status="built", cache_hit=False, image=plan.cache_image, logs=[*logs, retry_log], duration_seconds=time.time() - started)
 
@@ -1204,10 +1286,20 @@ def _build_arg_args() -> list[str]:
 
 
 def _recent_build_cache_images(limit: int = 8) -> list[str]:
-    proc = subprocess.run(["docker", "images", "--format", "{{.Repository}}:{{.Tag}}"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
+    try:
+        proc = subprocess.run(
+            ["docker", "image", "ls", "--filter", f"reference={CACHE_PREFIX}:*", "--format", "{{.Repository}}:{{.Tag}}"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=IMAGE_LIST_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        return []
     if proc.returncode != 0:
         return []
-    images = [line.strip() for line in proc.stdout.splitlines() if line.startswith(f"{CACHE_PREFIX}:")]
+    images = [line.strip() for line in proc.stdout.splitlines() if line.strip().startswith(f"{CACHE_PREFIX}:")]
     return images[:limit]
 
 
@@ -1333,6 +1425,7 @@ def _cache_key(root: Path, plan: BuildPlan) -> str:
         "install": plan.install_commands,
         "build": plan.build_commands,
         "manifest_hashes": _manifest_hashes(root),
+        "source_hashes": _source_hashes(root, plan),
     }
     hasher.update(json.dumps(payload, sort_keys=True).encode("utf-8"))
     return hasher.hexdigest()
@@ -1367,17 +1460,98 @@ def _manifest_hashes(root: Path) -> dict[str, str]:
     return result
 
 
+def _source_hashes(root: Path, plan: BuildPlan) -> dict[str, str]:
+    candidates = _cache_relevant_source_paths(root, plan)
+    result: dict[str, str] = {}
+    total = 0
+    for path in candidates[:SOURCE_HASH_FILE_LIMIT]:
+        try:
+            size = path.stat().st_size
+            if size > SOURCE_HASH_BYTES_LIMIT or total + size > SOURCE_HASH_BYTES_LIMIT:
+                continue
+            rel = path.relative_to(root).as_posix()
+            result[rel] = hashlib.sha256(path.read_bytes()).hexdigest()
+            total += size
+        except OSError:
+            continue
+    return result
+
+
+def _cache_relevant_source_paths(root: Path, plan: BuildPlan) -> list[Path]:
+    selected: dict[str, Path] = {}
+    for command in [plan.start_command or "", *plan.install_commands, *plan.build_commands]:
+        for rel in _paths_referenced_by_command(command):
+            path = (root / rel).resolve()
+            try:
+                path.relative_to(root.resolve())
+            except ValueError:
+                continue
+            if path.is_file() and not _skip_source_hash_path(path, root):
+                selected[path.relative_to(root).as_posix()] = path
+    if selected:
+        return [selected[key] for key in sorted(selected)]
+    paths: list[Path] = []
+    for current, dirs, files in os.walk(root):
+        current_path = Path(current)
+        dirs[:] = [name for name in dirs if name not in {".git", "node_modules", ".venv", "__pycache__", ".sandbox_deps", ".sandbox_venv", "target", "dist", "build", ".agent_sandbox"}]
+        for name in files:
+            path = current_path / name
+            if not _source_hash_extension(path) or _skip_source_hash_path(path, root):
+                continue
+            paths.append(path)
+    return sorted(paths, key=lambda item: item.relative_to(root).as_posix())
+
+
+def _paths_referenced_by_command(command: str) -> list[Path]:
+    paths: list[Path] = []
+    for token in re.findall(r"(?<![A-Za-z0-9_./-])([A-Za-z0-9_./-]+\.(?:py|js|mjs|cjs|ts|tsx|java|go|rs|sh|rb|php|jar))", command):
+        paths.append(Path(token))
+    module = re.search(r"\bpython\s+-m\s+([A-Za-z0-9_.-]+)", command)
+    if module:
+        paths.append(Path(*module.group(1).split(".")).with_suffix(".py"))
+    return paths
+
+
+def _source_hash_extension(path: Path) -> bool:
+    return path.suffix.lower() in {".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".java", ".go", ".rs", ".sh", ".rb", ".php"}
+
+
+def _skip_source_hash_path(path: Path, root: Path) -> bool:
+    try:
+        rel_parts = path.relative_to(root).parts
+    except ValueError:
+        return True
+    return any(part in {".git", "node_modules", ".venv", "__pycache__", ".sandbox_deps", ".sandbox_venv", "target", "dist", "build", ".agent_sandbox"} for part in rel_parts)
+
+
 def _image_exists(image: str) -> bool:
     if not image:
         return False
-    proc = subprocess.run(["docker", "image", "inspect", image], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
-    return proc.returncode == 0
+    cached = _IMAGE_EXISTS_CACHE.get(image)
+    if cached is not None:
+        return cached
+    try:
+        proc = subprocess.run(["docker", "image", "inspect", image], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=IMAGE_EXISTS_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        _IMAGE_EXISTS_CACHE[image] = False
+        return False
+    exists = proc.returncode == 0
+    _IMAGE_EXISTS_CACHE[image] = exists
+    return exists
+
+
+def _remember_image_exists(image: str, exists: bool) -> None:
+    if image:
+        _IMAGE_EXISTS_CACHE[image] = exists
 
 
 def _prune_cache(keep_image: str | None = None) -> None:
     if os.getenv("AGENT_SANDBOX_PRUNE_CACHE", "").strip().lower() not in {"1", "true", "yes"}:
         return
-    proc = subprocess.run(["docker", "images", "--format", "{{.Repository}}:{{.Tag}} {{.CreatedAt}}"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
+    try:
+        proc = subprocess.run(["docker", "images", "--format", "{{.Repository}}:{{.Tag}} {{.CreatedAt}}"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=IMAGE_LIST_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        return
     if proc.returncode != 0:
         return
     images = [line.split()[0] for line in proc.stdout.splitlines() if line.startswith(f"{CACHE_PREFIX}:")]
