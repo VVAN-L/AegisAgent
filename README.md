@@ -61,6 +61,16 @@ Open `http://127.0.0.1:8000` for the web UI or
 AegisAgent can run with official public base images, but dynamic compatibility
 is better when the second-layer reserve images are available locally.
 
+The reserve is optional, but recommended before scanning many agents. These
+images are built on your machine and are not uploaded to GitHub:
+
+- First-level images: per-agent `agent-sandbox-build:*` dependency images. They
+  are temporary and can be deleted after each run.
+- Second-level images: reusable `aegisagent-*` language images. Keep these
+  locally; they reduce repeated dependency/build failures.
+- Third-level images: public upstream images or mirrored public image names used
+  only when the local reserve is missing.
+
 Build all enhanced images:
 
 ```powershell
@@ -72,6 +82,71 @@ Or install dependencies and build images in one step:
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/setup.ps1 -BuildImages
 ```
+
+Build only one language image:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File docker/images/scripts/build.ps1 -Name python
+powershell -ExecutionPolicy Bypass -File docker/images/scripts/build.ps1 -Name node
+powershell -ExecutionPolicy Bypass -File docker/images/scripts/build.ps1 -Name go
+powershell -ExecutionPolicy Bypass -File docker/images/scripts/build.ps1 -Name java
+```
+
+Check whether the reserve is ready after the server starts:
+
+```powershell
+curl http://127.0.0.1:8000/api/image-reserve
+```
+
+### Docker Registry Mirror
+
+`setup.ps1` and `setup.sh` do not modify Docker Desktop or system daemon
+settings automatically. If Docker Hub pulls are slow or timing out, configure a
+registry mirror before building images.
+
+Docker Desktop on Windows:
+
+1. Open Docker Desktop.
+2. Go to Settings -> Docker Engine.
+3. Add or merge a `registry-mirrors` list.
+4. Apply and restart Docker Desktop.
+
+Example shape:
+
+```json
+{
+  "registry-mirrors": [
+    "https://your-reachable-docker-mirror.example"
+  ]
+}
+```
+
+Linux Docker Engine:
+
+```bash
+sudo mkdir -p /etc/docker
+sudo tee /etc/docker/daemon.json >/dev/null <<'JSON'
+{
+  "registry-mirrors": [
+    "https://your-reachable-docker-mirror.example"
+  ]
+}
+JSON
+sudo systemctl restart docker
+```
+
+Use a mirror that is reachable from your network. Mirror availability changes
+over time, so verify with:
+
+```powershell
+docker pull python:3.12-bookworm
+docker pull node:22-bookworm
+```
+
+The project Dockerfiles and generated build plans also configure package-level
+accelerators for apt, pip, npm, Go modules, Maven/Gradle, and Cargo where
+possible. Docker registry mirrors are still useful because they speed up the
+base image pull that happens before those package-level settings can run.
 
 ## API
 
@@ -233,6 +308,7 @@ Important tags:
 - `aegisagent-python:3.12-bookworm`
 - `aegisagent-node:22-bookworm`
 - `aegisagent-go:1.24-bookworm`
+- `aegisagent-go:1.25-bookworm` if you built or restored the Go 1.25 reserve for newer Go projects
 - `aegisagent-rust:1-bookworm`
 - `aegisagent-java:21-bookworm`
 - `aegisagent-universal:linux`
