@@ -19,19 +19,13 @@ fi
 ".venv/bin/python" -m pip install -r requirements.txt
 
 if [ "$BUILD_IMAGES" = "1" ]; then
-  for dockerfile in docker/images/*/Dockerfile; do
-    name="$(basename "$(dirname "$dockerfile")")"
-    case "$name" in
-      python) tag="aegisagent-python:3.12-bookworm" ;;
-      node) tag="aegisagent-node:22-bookworm" ;;
-      go) tag="aegisagent-go:1.24-bookworm" ;;
-      rust) tag="aegisagent-rust:1-bookworm" ;;
-      java) tag="aegisagent-java:21-bookworm" ;;
-      universal) tag="aegisagent-universal:linux" ;;
-      *) continue ;;
-    esac
-    docker build -t "$tag" "$(dirname "$dockerfile")"
-  done
+  docker build -t aegisagent-python:3.12-bookworm docker/images/python
+  docker build -t aegisagent-node:22-bookworm docker/images/node
+  docker build --build-arg GO_VERSION=1.24 -t aegisagent-go:1.24-bookworm docker/images/go
+  docker build --build-arg GO_VERSION=1.25 -t aegisagent-go:1.25-bookworm docker/images/go
+  docker build -t aegisagent-rust:1-bookworm docker/images/rust
+  docker build -t aegisagent-java:21-bookworm docker/images/java
+  docker build -t aegisagent-universal:linux docker/images/universal
 fi
 
 cat <<'MSG'

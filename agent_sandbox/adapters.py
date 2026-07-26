@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from . import image_reserve
+from .fs_utils import safe_walk_files
 
 
 @dataclass
@@ -111,6 +112,22 @@ def detect_adapters(root: Path, profile: Any) -> list[AdapterCandidate]:
                 fake_llm=True,
                 confidence=0.86,
                 reason="CrewAI files or dependency markers found.",
+            )
+        )
+
+    if _looks_like_browser_use_script_cli(root, pyproject, requirements, all_text):
+        candidates.append(
+            AdapterCandidate(
+                "python-browser-use-script-cli",
+                "python",
+                "Python",
+                "Browser-use script CLI",
+                "cli",
+                _python_image(root),
+                install=_python_install(root),
+                start=f"{_venv_prefix()} PYTHONPATH=/workspace:/workspace/.sandbox_deps/python:$PYTHONPATH browser-use",
+                confidence=0.88,
+                reason="browser-use script-style CLI markers found.",
             )
         )
 
@@ -253,8 +270,9 @@ def _read_text(path: Path) -> str:
 
 def _sample_text(root: Path) -> str:
     parts = []
-    for path in list(root.rglob("*"))[:500]:
-        if path.is_file() and path.suffix.lower() in {".py", ".js", ".ts", ".json", ".yaml", ".yml", ".toml", ".md"}:
+    files, _warnings = safe_walk_files(root, limit=500)
+    for path in files:
+        if path.suffix.lower() in {".py", ".js", ".ts", ".json", ".yaml", ".yml", ".toml", ".md"}:
             parts.append(_read_text(path)[:4000])
     return "\n".join(parts)
 
@@ -505,6 +523,16 @@ def _looks_like_python_mcp(root: Path, text: str) -> bool:
 
 def _looks_like_crewai(root: Path, pyproject: str, requirements: str, text: str) -> bool:
     return any((root / name).exists() for name in ("agents.yaml", "tasks.yaml", "crew.py")) or re.search(r"\bcrewai\b", f"{pyproject}\n{requirements}\n{text}", re.I) is not None
+
+
+def _looks_like_browser_use_script_cli(root: Path, pyproject: str, requirements: str, text: str) -> bool:
+    all_text = f"{pyproject}\n{requirements}\n{text}".lower()
+    return (
+        "browser-use <<'py'" in all_text
+        or 'browser-use <<"py"' in all_text
+        or "new_tab(url)" in all_text
+        or (root / "skills" / "browser-use" / "SKILL.md").exists()
+    )
 
 
 def _looks_like_langchain(pyproject: str, requirements: str, text: str) -> bool:

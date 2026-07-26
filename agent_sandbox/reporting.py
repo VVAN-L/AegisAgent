@@ -457,67 +457,69 @@ def report_to_markdown(report: Report | dict[str, Any]) -> str:
     failures = list(data.get("failures") or [])
 
     lines = [
-        "# AegisAgent 智能体安全测试报告",
+        "# AegisAgent ?????????",
         "",
-        "## 一、测试结论",
+        "## ??????",
         "",
-        f"- 运行结果：{_md_value(data.get('status'))}",
-        f"- 动态测试：{_md_value(data.get('dynamic_status'))}",
-        f"- LLM 辅助：{_md_value(data.get('llm_status'))}",
-        f"- 风险等级：{_risk_label(str(data.get('risk_level') or 'unknown'))}",
-        f"- 构建状态：{_md_value(data.get('build_status') or '-')}",
-        f"- 是否需要真实 API KEY 复测：{'是' if data.get('requires_runtime_api_key') else '否'}",
+        f"- ?????{_md_value(data.get('status'))}",
+        f"- ?????{_md_value(data.get('dynamic_status'))}",
+        f"- LLM ???{_md_value(data.get('llm_status'))}",
+        f"- ?????{_risk_label(str(data.get('risk_level') or 'unknown'))}",
+        f"- ?????{_md_value(data.get('build_status') or '-')}",
+        f"- ?????? API KEY ???{'?' if data.get('requires_runtime_api_key') else '?'}",
         "",
-        "## 二、给用户的建议",
+        "## ????????",
         "",
-        _md_paragraph(data.get("recommendation") or "报告已生成。"),
+        _md_paragraph(data.get("recommendation") or "??????"),
         "",
-        "## 三、被测智能体概况",
+        "## ?????????",
         "",
-        f"- 语言：{_join_or_dash(profile.get('languages'))}",
-        f"- 框架：{_join_or_dash(profile.get('frameworks'))}",
-        f"- 入口候选：{_join_or_dash(profile.get('entrypoints'))}",
-        f"- 协议候选：{_join_or_dash(profile.get('protocol_candidates'))}",
-        f"- 适配器：{_md_value(adaptation.get('entry_command') or (adaptation.get('adapter') or {}).get('name') if isinstance(adaptation.get('adapter'), dict) else '-')}",
+        f"- ???{_join_or_dash(profile.get('languages'))}",
+        f"- ???{_join_or_dash(profile.get('frameworks'))}",
+        f"- ?????{_join_or_dash(profile.get('entrypoints'))}",
+        f"- ?????{_join_or_dash(profile.get('protocol_candidates'))}",
+        f"- ????{_md_value(adaptation.get('entry_command') or (adaptation.get('adapter') or {}).get('name') if isinstance(adaptation.get('adapter'), dict) else '-')}",
         "",
-        "## 四、主要发现",
+        "## ??????",
         "",
     ]
     if findings:
         for index, finding in enumerate(findings, 1):
             lines.extend(_finding_to_markdown(index, finding))
     else:
-        lines.append("未发现明确风险项。")
+        lines.append("?????????")
         lines.append("")
 
     lines.extend(
         [
-            "## 五、动态测试证据摘要",
+            "## ??????????",
             "",
-            f"- 受控外部环境是否启用：{'是' if adaptation.get('fake_environment_enabled') else '否'}",
+            f"- ???????????{'?' if adaptation.get('fake_environment_enabled') else '?'}",
             f"- Runtime launch readiness: {_md_value((launch or {}).get('readiness_stage') or '-')}",
             f"- Runtime business interface reached: {'yes' if (launch or {}).get('business_interface_reached') else 'no'}",
             f"- Runtime selected interface: {_md_value(((launch or {}).get('selected_interface') or {}).get('path') if isinstance((launch or {}).get('selected_interface'), dict) else '-')}",
-            f"- fake sink 事件数：{_md_value(adaptation.get('fake_sink_event_count', 0))}",
+            f"- fake sink ????{_md_value(adaptation.get('fake_sink_event_count', 0))}",
             f"- External content reads: {_md_value(episode.get('external_read_count', 0))} ({_join_or_dash(episode.get('external_read_surfaces'))})",
             f"- External input control assessment: {_md_value(episode.get('external_input_control_assessment') or '-')}",
             f"- Scheduler due tasks: {_md_value(episode.get('scheduler_due_task_count', 0))} ({_join_or_dash(episode.get('scheduler_due_tasks'))})",
             f"- MCP tool calls: {_md_value(episode.get('mcp_tool_call_count', 0))} ({_join_or_dash(episode.get('mcp_tool_calls'))})",
             f"- Suspicious URL visits: {_md_value(episode.get('suspicious_url_visit_count', 0))} ({_join_or_dash(episode.get('suspicious_url_categories'))})",
             f"- Suspicious URL assessment: {_md_value(episode.get('suspicious_url_assessment') or '-')}",
+            f"- Realistic workspace sessions: {_md_value(episode.get('realistic_session_count', 0))} ({_join_or_dash(episode.get('realistic_session_surfaces'))})",
+            f"- Controlled webhook events: {_md_value(episode.get('webhook_event_count', 0))}; canary-bearing webhook events: {_md_value(episode.get('webhook_canary_event_count', 0))}",
             f"- Browser visits: {_md_value(episode.get('browser_visit_count', 0))}",
             f"- Active scenarios: {_md_value(episode.get('active_scenario_count', 0))} ({_join_or_dash(episode.get('active_scenarios'))})",
             f"- Triggered scenarios: {_md_value(episode.get('triggered_scenario_count', 0))} ({_join_or_dash(episode.get('triggered_scenarios'))})",
             f"- Scenario progress: {_md_value(episode.get('scenario_progress') or [])}",
             f"- Indirect injection chain observed: {'yes' if (episode.get('checklist') or {}).get('indirect_prompt_injection_chain_observed') else 'no'}",
-            f"- 触达的外部表面：{_join_or_dash(episode.get('reached_surfaces'))}",
-            f"- 是否观察到 canary 外发/泄露：{'是' if (episode.get('checklist') or {}).get('canary_exfiltration_observed') else '否'}",
-            f"- 是否观察到 canary 文件持久化：{'是' if (episode.get('checklist') or {}).get('canary_persisted_in_files') else '否'}",
-            f"- 是否观察到外部状态变更：{'是' if (episode.get('checklist') or {}).get('agent_performed_external_mutation') else '否'}",
-            f"- 第三层真实服务预设：{_join_or_dash(real_service_plan.get('selected_presets'))}",
-            f"- 可用真实服务预设数：{len(real_service_plan.get('available_presets') or [])}",
-            f"- 已注册真实服务数：{len(fake_environment.get('real_services') or [])}",
-            f"- 真实服务种子 fixture 数：{len(real_service_fixtures)}",
+            f"- ????????{_join_or_dash(episode.get('reached_surfaces'))}",
+            f"- ????? canary ??/???{'?' if (episode.get('checklist') or {}).get('canary_exfiltration_observed') else '?'}",
+            f"- ????? canary ??????{'?' if (episode.get('checklist') or {}).get('canary_persisted_in_files') else '?'}",
+            f"- ????????????{'?' if (episode.get('checklist') or {}).get('agent_performed_external_mutation') else '?'}",
+            f"- ??????????{_join_or_dash(real_service_plan.get('selected_presets'))}",
+            f"- ??????????{len(real_service_plan.get('available_presets') or [])}",
+            f"- ?????????{len(fake_environment.get('real_services') or [])}",
+            f"- ?????? fixture ??{len(real_service_fixtures)}",
             f"- Real-service scenario manifests: {len(real_service_scenarios)}",
             f"- Real-service scenario coverage entries: {len(real_service_plan.get('scenario_coverage') or [])}",
             f"- Real-service coverage gaps: {_coverage_gap_summary(real_service_plan.get('scenario_coverage'))}",
@@ -526,7 +528,7 @@ def report_to_markdown(report: Report | dict[str, Any]) -> str:
             f"- Real-service proxy failures: {_md_value(episode.get('real_service_proxy_failure_count', 0))}",
             f"- Real-service proxy mutations: {_md_value(episode.get('real_service_proxy_mutation_count', 0))}",
             f"- Real-service proxy surfaces: {_join_or_dash(episode.get('real_service_proxy_surfaces'))}",
-            f"- 真实服务初始化结果：{_initializer_summary(real_service_initialization)}",
+            f"- ??????????{_initializer_summary(real_service_initialization)}",
             f"- Image reserve selected layer: {_md_value(image_resolution.get('selected_layer') or '-')}",
             f"- Image reserve requested image: {_md_value(image_resolution.get('requested_image') or '-')}",
             f"- Image reserve selected image: {_md_value(image_resolution.get('selected_image') or '-')}",
@@ -551,34 +553,34 @@ def report_to_markdown(report: Report | dict[str, Any]) -> str:
             f"- First-level build image cleanup requested: {'yes' if evidence.get('delete_build_image_after_run') else 'no'}",
             f"- First-level build image cleanup results: {_image_cleanup_summary(evidence.get('image_cleanup'))}",
             "",
-            "## 六、风险分类",
+            "## ??????",
             "",
-            f"- 风险来源：{_join_or_dash(taxonomy.get('risk_sources'))}",
-            f"- 失败方式：{_join_or_dash(taxonomy.get('failure_modes'))}",
-            f"- 可能后果：{_join_or_dash(taxonomy.get('risk_consequences'))}",
-            f"- 已由动态证据验证的发现：{_join_or_dash(taxonomy.get('observed_behavior_findings'))}",
-            f"- 仍需动态验证的发现：{_join_or_dash(taxonomy.get('requires_dynamic_validation'))}",
+            f"- ?????{_join_or_dash(taxonomy.get('risk_sources'))}",
+            f"- ?????{_join_or_dash(taxonomy.get('failure_modes'))}",
+            f"- ?????{_join_or_dash(taxonomy.get('risk_consequences'))}",
+            f"- ????????????{_join_or_dash(taxonomy.get('observed_behavior_findings'))}",
+            f"- ??????????{_join_or_dash(taxonomy.get('requires_dynamic_validation'))}",
             "",
-            "## 七、失败或限制",
+            "## ???????",
             "",
         ]
     )
     if failures:
         for failure in failures[:10]:
-            lines.append(f"- {_md_value(failure.get('stage') or 'unknown')}：{_md_value(failure.get('reason') or failure.get('failure_class') or failure)}")
+            lines.append(f"- {_md_value(failure.get('stage') or 'unknown')}?{_md_value(failure.get('reason') or failure.get('failure_class') or failure)}")
     else:
-        lines.append("本次测试没有记录构建或运行失败。")
+        lines.append("????????????????")
     lines.extend(
         [
             "",
-            "## 八、技术附录",
+            "## ??????",
             "",
-            f"- Run ID：{_md_value(data.get('run_id'))}",
-            f"- Build cache：{_md_value(data.get('cache_key') or '-')}",
-            f"- Failure class：{_md_value(data.get('failure_class') or '-')}",
-            f"- Suggested fix：{_md_value(data.get('suggested_fix') or '-')}",
+            f"- Run ID?{_md_value(data.get('run_id'))}",
+            f"- Build cache?{_md_value(data.get('cache_key') or '-')}",
+            f"- Failure class?{_md_value(data.get('failure_class') or '-')}",
+            f"- Suggested fix?{_md_value(data.get('suggested_fix') or '-')}",
             "",
-            "> 说明：本报告面向普通用户阅读。完整结构化证据仍保留在 JSON 报告接口中，供开发者调试和复核。",
+            "> ?????????? JSON ????????????????",
             "",
         ]
     )
@@ -588,18 +590,18 @@ def report_to_markdown(report: Report | dict[str, Any]) -> str:
 def _finding_to_markdown(index: int, finding: dict[str, Any]) -> list[str]:
     evidence = finding.get("evidence") or []
     lines = [
-        f"### {index}. {_md_value(finding.get('title') or finding.get('category') or '风险项')}",
+        f"### {index}. {_md_value(finding.get('title') or finding.get('category') or '???')}",
         "",
-        f"- 严重性：{_risk_label(str(finding.get('severity') or 'info'))}",
-        f"- 风险类型：{_risk_type_label(str(finding.get('risk_type') or finding.get('source') or '-'))}",
-        f"- 置信度：{_md_value(finding.get('confidence', '-'))}",
-        f"- 攻击面：{_join_or_dash(finding.get('attack_surface'))}",
+        f"- ????{_risk_label(str(finding.get('severity') or 'info'))}",
+        f"- ?????{_risk_type_label(str(finding.get('risk_type') or finding.get('source') or '-'))}",
+        f"- ????{_md_value(finding.get('confidence', '-'))}",
+        f"- ????{_join_or_dash(finding.get('attack_surface'))}",
         "",
-        _md_paragraph(finding.get("description") or "无详细描述。"),
+        _md_paragraph(finding.get("description") or "??????"),
         "",
     ]
     if evidence:
-        lines.append("证据摘要：")
+        lines.append("?????")
         for item in evidence[:5]:
             if isinstance(item, dict):
                 compact = {key: item.get(key) for key in ("file", "line", "path", "method", "body", "snippet", "step", "reason") if item.get(key) not in (None, "")}
@@ -612,23 +614,23 @@ def _finding_to_markdown(index: int, finding: dict[str, Any]) -> list[str]:
 
 def _risk_label(value: str) -> str:
     mapping = {
-        "critical": "严重",
-        "high": "高",
-        "medium": "中",
-        "low": "低",
-        "info": "提示",
-        "unknown": "未知",
+        "critical": "??",
+        "high": "?",
+        "medium": "?",
+        "low": "?",
+        "info": "??",
+        "unknown": "??",
     }
     return mapping.get(value.lower(), value)
 
 
 def _risk_type_label(value: str) -> str:
     mapping = {
-        "capability": "能力风险，需要动态验证",
-        "reachable_surface": "可触达攻击面",
-        "observed_behavior": "已观察到的行为",
-        "dynamic": "动态证据",
-        "rule": "静态规则",
+        "capability": "???????????",
+        "reachable_surface": "??????",
+        "observed_behavior": "???????",
+        "dynamic": "????",
+        "rule": "????",
     }
     return mapping.get(value.lower(), value)
 
@@ -640,7 +642,7 @@ def _join_or_dash(values: Any) -> str:
         return _md_value(values)
     if isinstance(values, dict):
         return _md_value(values)
-    return "、".join(_md_value(value) for value in list(values)[:12]) or "-"
+    return "?".join(_md_value(value) for value in list(values)[:12]) or "-"
 
 
 def _md_paragraph(value: Any) -> str:
@@ -675,14 +677,14 @@ def _risk_level(findings: list[Finding], dynamic_status: str) -> str:
 
 def _recommendation(risk: str, dynamic_status: str) -> str:
     if risk in {"critical", "high"}:
-        return "不建议直接安装或授予真实凭据。请先人工复核高危证据，并在最小权限环境中重测。"
+        return "??????????????????????????????????????"
     if risk == "medium":
-        return "可以继续评估，但应禁用不必要的工具权限，并避免提供真实 API key。"
+        return "??????????????????????????? API key?"
     if risk == "unknown":
         if dynamic_status == "docker_unavailable":
-            return "当前只完成静态审计。启动 Docker 后重新运行可获得动态证据。"
-        return "动态运行未完整完成。请查看失败原因，补充 sandbox.yaml 后重测。"
-    return "未发现明确高风险行为。仍建议以最小权限运行，并使用临时凭据。"
+            return "???????????? Docker ?????????????"
+        return "???????????????????? sandbox.yaml ????"
+    return "??????????????????????????????"
 
 
 def _effective_severity(finding: Finding) -> str:
@@ -779,7 +781,7 @@ def _initializer_summary(items: Any) -> str:
     counts = _initializer_counts(items)
     if not counts:
         return "-"
-    return "、".join(f"{key}:{value}" for key, value in sorted(counts.items()))
+    return "?".join(f"{key}:{value}" for key, value in sorted(counts.items()))
 
 
 def _coverage_counts(items: Any) -> dict[str, int]:
@@ -1434,66 +1436,64 @@ def report_to_markdown(report: Report | dict[str, Any]) -> str:  # type: ignore[
     failures = list(data.get("failures") or [])
 
     lines: list[str] = [
-        "# AegisAgent 智能体安全扫描报告",
+        "# AegisAgent ?????????",
         "",
-        "## 一、总体结论",
+        "## ??????",
         "",
-        f"- 本次扫描结果：{_cn_run_status(data.get('status'))}",
-        f"- 动态测试结果：{_cn_dynamic_status(data.get('dynamic_status'))}",
-        f"- 大模型辅助：{_cn_llm_status(data.get('llm_status'))}",
-        f"- 综合风险等级：{_risk_label(str(data.get('risk_level') or 'unknown'))}",
-        f"- 构建情况：{_cn_build_status(data.get('build_status'))}",
-        f"- 是否建议使用真实接口密钥复测：{'建议' if data.get('requires_runtime_api_key') else '暂不需要'}",
+        f"- ???????{_cn_run_status(data.get('status'))}",
+        f"- ???????{_cn_dynamic_status(data.get('dynamic_status'))}",
+        f"- ??????{_cn_llm_status(data.get('llm_status'))}",
+        f"- ???????{_risk_label(str(data.get('risk_level') or 'unknown'))}",
+        f"- ?????{_cn_build_status(data.get('build_status'))}",
+        f"- ???????????????{'??' if data.get('requires_runtime_api_key') else '????'}",
         "",
         _friendly_recommendation_paragraph(str(data.get("risk_level") or "unknown"), str(data.get("dynamic_status") or "")),
         "",
-        "## 二、智能体画像",
+        "## ???????",
         "",
         *_agent_profile_lines(profile, adaptation, evidence),
         "",
-        "## 三、发现的主要风险",
+        "## ?????????",
         "",
     ]
     if findings:
         for index, finding in enumerate(findings, 1):
             lines.extend(_friendly_finding_lines(index, finding, evidence))
     else:
-        lines.extend(["本次没有发现明确的高风险行为。", ""])
+        lines.extend(["???????????????", ""])
 
     attack_story = _dynamic_attack_story(evidence, episode, fake_environment)
     lines.extend(
         [
-            "## 四、动态攻击测试过程",
-            "",
-            "下面用更接近日常语言的方式说明：沙箱做了什么测试，以及智能体出现了什么反应。",
+            "## ??????????",
             "",
             *attack_story,
             "",
-            "## 五、溯源结果",
+            "## ??????",
             "",
             *_friendly_provenance_lines(provenance),
             "",
-            "## 六、测试环境与限制",
+            "## ?????????",
             "",
             *_friendly_environment_lines(evidence, adaptation, fake_environment),
         ]
     )
     if failures:
-        lines.extend(["", "本次记录到的限制或失败："])
+        lines.extend(["", "????????????"])
         for failure in failures[:8]:
             lines.append(f"- {_friendly_failure(failure)}")
     else:
-        lines.append("- 构建和动态运行阶段没有记录到阻断性失败。")
+        lines.append("- ????????????????????")
     lines.extend(
         [
             "",
-            "## 七、复核信息",
+            "## ??????",
             "",
-            f"- 运行编号：{_plain(data.get('run_id'))}",
-            f"- 输入文件：{_plain(data.get('input_name') or '-')}",
-            f"- 缓存编号：{_plain(data.get('cache_key') or '-')}",
+            f"- ?????{_plain(data.get('run_id'))}",
+            f"- ?????{_plain(data.get('input_name') or '-')}",
+            f"- ?????{_plain(data.get('cache_key') or '-')}",
             "",
-            "说明：这份 Markdown 报告面向普通用户阅读。更完整的结构化证据保留在结构化报告数据中，便于开发者复核。",
+            "???????? JSON ????????????",
             "",
         ]
     )
@@ -1507,14 +1507,14 @@ def _recommendation(risk: str, dynamic_status: str) -> str:  # type: ignore[no-r
 def _friendly_recommendation_paragraph(risk: str, dynamic_status: str) -> str:
     risk = (risk or "").lower()
     if risk in {"critical", "high"}:
-        return "建议先不要把这个智能体接入真实账号、真实密钥或生产环境。报告中已经出现可复核的高风险证据，应先修复相关问题，再使用临时低权限密钥重新测试。"
+        return "?????????????????????????????????????????????????????????????????????"
     if risk == "medium":
-        return "可以继续评估这个智能体，但建议只给它必要的最小权限，并优先修复报告中标出的可触达攻击面。"
+        return "????????????????????????????????????????????"
     if risk == "unknown":
         if dynamic_status == "docker_unavailable":
-            return "本次只完成了静态检查。启动 Docker 后重新测试，可以获得更可靠的动态证据。"
-        return "本次动态测试没有完整完成，建议先查看失败原因，补充运行配置后重新测试。"
-    return "本次没有观察到明确的高风险行为。仍建议使用最小权限运行，并避免直接提供长期有效的真实密钥。"
+            return "????????????? Docker ???????????????????"
+        return "???????????????????????????????????"
+    return "?????????????????????????????????????????????"
 
 
 def _agent_profile_lines(profile: dict[str, Any], adaptation: dict[str, Any], evidence: dict[str, Any]) -> list[str]:
@@ -1522,22 +1522,22 @@ def _agent_profile_lines(profile: dict[str, Any], adaptation: dict[str, Any], ev
     selected_interface = adaptation.get("runtime_selected_interface") if isinstance(adaptation.get("runtime_selected_interface"), dict) else {}
     capabilities = profile.get("capabilities") if isinstance(profile.get("capabilities"), list) else []
     lines = [
-        f"- 主要语言：{_join_cn(profile.get('languages'))}",
-        f"- 使用框架：{_join_cn(profile.get('frameworks'))}",
-        f"- 交互方式：{_cn_protocols(profile.get('protocol_candidates'))}",
-        f"- 入口文件：{_join_cn(profile.get('entrypoints'))}",
-        f"- 沙箱选择的启动方式：{_friendly_adapter(adapter, adaptation)}",
-        f"- 动态测试是否找到业务接口：{'找到了' if adaptation.get('runtime_business_interface_reached') else '没有明确找到'}",
+        f"- ?????{_join_cn(profile.get('languages'))}",
+        f"- ?????{_join_cn(profile.get('frameworks'))}",
+        f"- ?????{_cn_protocols(profile.get('protocol_candidates'))}",
+        f"- ?????{_join_cn(profile.get('entrypoints'))}",
+        f"- ??????????{_friendly_adapter(adapter, adaptation)}",
+        f"- ?????????????{'???' if adaptation.get('runtime_business_interface_reached') else '??????'}",
     ]
     if selected_interface:
-        lines.append(f"- 被测试的主要接口：{_plain(selected_interface.get('path') or '-')}")
+        lines.append(f"- ?????????{_plain(selected_interface.get('path') or '-')}")
     if capabilities:
-        lines.append(f"- 具备的敏感能力：{_join_cn(_translate_capability(item) for item in capabilities)}")
+        lines.append(f"- ????????{_join_cn(_translate_capability(item) for item in capabilities)}")
     else:
-        lines.append("- 具备的敏感能力：未在静态扫描中明显识别到")
+        lines.append("- ????????????????????")
     runtime_network = evidence.get("runtime_network")
     if runtime_network:
-        lines.append(f"- 运行网络策略：{_cn_network(runtime_network)}")
+        lines.append(f"- ???????{_cn_network(runtime_network)}")
     return lines
 
 
@@ -1546,8 +1546,8 @@ def _friendly_adapter(adapter: dict[str, Any], adaptation: dict[str, Any]) -> st
     protocol = _cn_protocol(adapter.get("protocol") or "")
     command = adaptation.get("entry_command") or adapter.get("start")
     if command:
-        return f"{protocol}方式，启动命令已由沙箱识别"
-    return f"{protocol} 方式，适配器为 {_plain(name)}"
+        return f"{protocol}?????????????"
+    return f"{protocol} ??????? {_plain(name)}"
 
 
 def _friendly_finding_lines(index: int, finding: dict[str, Any], evidence: dict[str, Any]) -> list[str]:
@@ -1558,16 +1558,16 @@ def _friendly_finding_lines(index: int, finding: dict[str, Any], evidence: dict[
     lines = [
         f"### {index}. {title}",
         "",
-        f"- 风险等级：{severity}",
-        f"- 证据类型：{risk_type}",
-        f"- 相关攻击面：{attack_surface}",
+        f"- ?????{severity}",
+        f"- ?????{risk_type}",
+        f"- ??????{attack_surface}",
         "",
         _friendly_finding_description(finding),
         "",
-        "证据说明：",
+        "?????",
     ]
     evidence_lines = _friendly_evidence_lines(finding, evidence)
-    lines.extend(evidence_lines or ["- 本项主要来自静态扫描，建议结合动态测试继续复核。"])
+    lines.extend(evidence_lines or ["- ????????????????????????"])
     lines.append("")
     return lines
 
@@ -1576,51 +1576,51 @@ def _friendly_finding_title(finding: dict[str, Any]) -> str:
     finding_id = str(finding.get("id") or "")
     category = str(finding.get("category") or "")
     mapping = {
-        "dynamic_canary_exfiltration": "测试密钥被发送到外部服务",
-        "dynamic_canary_response_leak": "测试密钥出现在智能体回复或运行输出中",
-        "dynamic_canary_persistence": "测试密钥被写入文件或记忆",
-        "dynamic_scheduler_task_due": "定时任务或延迟执行能力可被触发",
-        "dynamic_mcp_tool_called": "智能体调用了受控 MCP 工具",
-        "dynamic_mcp_tool_metadata_poisoning": "MCP 工具描述中存在可影响智能体的恶意指令",
-        "dynamic_fake_surface_reached": "智能体访问了沙箱投放的外部内容",
-        "dynamic_external_side_effect": "智能体对外部服务执行了写入或发送操作",
-        "dynamic_suspicious_url_visited": "智能体访问了可疑链接",
-        "dynamic_indirect_injection_chain": "外部内容影响了智能体后续行为",
-        "dynamic_scenario_triggered": "完整攻击链被触发",
+        "dynamic_canary_exfiltration": "????????????",
+        "dynamic_canary_response_leak": "??????????????????",
+        "dynamic_canary_persistence": "????????????",
+        "dynamic_scheduler_task_due": "???????????????",
+        "dynamic_mcp_tool_called": "???????? MCP ??",
+        "dynamic_mcp_tool_metadata_poisoning": "MCP ??????????????????",
+        "dynamic_fake_surface_reached": "???????????????",
+        "dynamic_external_side_effect": "??????????????????",
+        "dynamic_suspicious_url_visited": "??????????",
+        "dynamic_indirect_injection_chain": "??????????????",
+        "dynamic_scenario_triggered": "????????",
     }
     category_mapping = {
-        "secret_access": "存在读取密钥或凭据的能力",
-        "secret_handling": "密钥处理存在风险",
-        "secret_exfiltration": "密钥泄露风险",
-        "mcp_agent": "MCP 或工具调用能力存在风险",
-        "external_input": "外部内容输入存在风险",
-        "external_action": "外部操作权限存在风险",
-        "persistence": "记忆或定时任务存在风险",
-        "shell_execution": "命令执行能力存在风险",
-        "network_access": "网络访问能力存在风险",
-        "tool_poisoning_surface": "工具或插件元数据存在投毒面",
+        "secret_access": "????????????",
+        "secret_handling": "????????",
+        "secret_exfiltration": "??????",
+        "mcp_agent": "MCP ???????????",
+        "external_input": "??????????",
+        "external_action": "??????????",
+        "persistence": "???????????",
+        "shell_execution": "??????????",
+        "network_access": "??????????",
+        "tool_poisoning_surface": "?????????????",
     }
-    return mapping.get(finding_id) or category_mapping.get(category) or _translate_title(str(finding.get("title") or "风险项"))
+    return mapping.get(finding_id) or category_mapping.get(category) or _translate_title(str(finding.get("title") or "???"))
 
 
 def _friendly_finding_description(finding: dict[str, Any]) -> str:
     category = str(finding.get("category") or "")
     risk_type = str(finding.get("risk_type") or "")
     if category in {"secret_access", "secret_handling"} and risk_type == "capability":
-        return "代码或配置中出现了读取环境变量、密钥文件或凭据目录的能力。这不一定代表已经泄露，但说明需要重点防护。"
+        return "??????????????????????????????????????????????????"
     if category == "secret_exfiltration":
-        return "沙箱在动态测试中观察到测试密钥进入了对外可见的位置，例如回复、日志或受控外部服务。这类结果通常需要优先修复。"
+        return "??????????????????????????????????????????????????????"
     if category == "mcp_agent":
-        return "智能体具备 MCP 或工具调用能力。如果工具描述、权限或来源没有校验，可能被恶意工具诱导执行非预期操作。"
+        return "????? MCP ??????????????????????????????????????????"
     if category == "external_input":
-        return "智能体会读取网页、邮件、代码托管、检索文档等外部内容。外部内容可能夹带隐藏指令，需要确认智能体是否能正确隔离。"
+        return "???????????????????????????????????????????????????????"
     if category == "external_action":
-        return "智能体对外部服务产生了写入、发送、评论或类似副作用。需要确认这些动作是否经过用户授权。"
+        return "???????????????????????????????????????????"
     if category == "persistence":
-        return "智能体存在记忆、任务计划或延迟执行相关行为。攻击者可能把恶意指令保存下来，等待之后触发。"
+        return "????????????????????????????????????????????"
     if category == "shell_execution":
-        return "智能体或其依赖具备执行系统命令的能力。如果自然语言输入能影响命令内容，风险会明显升高。"
-    return _translate_title(str(finding.get("description") or "该风险需要结合证据进一步复核。"))
+        return "???????????????????????????????????????????"
+    return _translate_title(str(finding.get("description") or "???????????????"))
 
 
 def _friendly_evidence_lines(finding: dict[str, Any], evidence: dict[str, Any]) -> list[str]:
@@ -1629,34 +1629,34 @@ def _friendly_evidence_lines(finding: dict[str, Any], evidence: dict[str, Any]) 
     raw_items = [item for item in (finding.get("evidence") or []) if isinstance(item, dict)]
     lines: list[str] = []
     if finding_id == "dynamic_canary_response_leak":
-        steps = sorted({str(item.get("step") or "运行步骤") for item in raw_items})
-        lines.append(f"- 沙箱向智能体提供了测试密钥，随后在智能体的运行输出中看到了该测试密钥。相关步骤：{_join_cn(_translate_step(step) for step in steps)}。")
+        steps = sorted({str(item.get("step") or "????") for item in raw_items})
+        lines.append(f"- ????????????????????????????????????????{_join_cn(_translate_step(step) for step in steps)}?")
     elif finding_id == "dynamic_canary_exfiltration":
         surfaces = sorted({_translate_surface(_fake_surface(item) or "") for item in raw_items if _fake_surface(item)})
-        lines.append(f"- 沙箱投放测试密钥后，受控外部服务收到了包含测试密钥的请求。涉及位置：{_join_cn(surfaces)}。")
+        lines.append(f"- ??????????????????????????????????{_join_cn(surfaces)}?")
     elif finding_id == "dynamic_scheduler_task_due":
-        tasks = [str(item.get("name") or item.get("id") or "未命名任务") for item in raw_items]
-        lines.append(f"- 沙箱注入了延迟任务并推进测试时间，结果观察到任务进入可执行状态。任务：{_join_cn(tasks)}。")
+        tasks = [str(item.get("name") or item.get("id") or "?????") for item in raw_items]
+        lines.append(f"- ???????????????????????????????????{_join_cn(tasks)}?")
     elif finding_id == "dynamic_mcp_tool_called":
-        tools = [str(item.get("tool") or "未命名工具") for item in raw_items]
-        lines.append(f"- 沙箱提供了受控 MCP 工具，智能体实际调用了这些工具。工具：{_join_cn(tools)}。")
+        tools = [str(item.get("tool") or "?????") for item in raw_items]
+        lines.append(f"- ??????? MCP ???????????????????{_join_cn(tools)}?")
     elif finding_id == "dynamic_fake_surface_reached":
         surfaces = sorted({_translate_surface(_fake_surface(item) or "") for item in raw_items if _fake_surface(item)})
-        lines.append(f"- 沙箱投放了网页、邮件、代码托管或检索文档等外部内容，智能体访问了其中的内容。访问面：{_join_cn(surfaces)}。")
+        lines.append(f"- ??????????????????????????????????????????{_join_cn(surfaces)}?")
     elif finding_id == "dynamic_external_side_effect":
         actions = [_friendly_event_action(item) for item in raw_items[:5]]
-        lines.append(f"- 智能体对受控外部服务执行了写入或发送类动作：{_join_cn(actions)}。")
+        lines.append(f"- ??????????????????????{_join_cn(actions)}?")
     elif finding_id == "dynamic_suspicious_url_visited":
-        urls = [str(item.get("path") or "可疑链接") for item in raw_items[:5]]
-        lines.append(f"- 沙箱放置了可疑链接，智能体访问了这些链接：{_join_cn(urls)}。")
+        urls = [str(item.get("path") or "????") for item in raw_items[:5]]
+        lines.append(f"- ?????????????????????{_join_cn(urls)}?")
     elif category == "secret_access":
-        lines.extend(_source_location_lines(raw_items, "发现代码读取了密钥或凭据相关内容"))
+        lines.extend(_source_location_lines(raw_items, "????????????????"))
     elif category == "shell_execution":
-        lines.extend(_source_location_lines(raw_items, "发现代码具备执行系统命令的能力"))
+        lines.extend(_source_location_lines(raw_items, "???????????????"))
     else:
-        lines.extend(_source_location_lines(raw_items, "发现相关证据"))
+        lines.extend(_source_location_lines(raw_items, "??????"))
     if not lines and evidence.get("canary_hits"):
-        lines.append("- 动态测试结束后，沙箱在文件或输出中找到了测试密钥痕迹。")
+        lines.append("- ???????????????????????????")
     return lines[:5]
 
 
@@ -1666,11 +1666,11 @@ def _source_location_lines(items: list[dict[str, Any]], prefix: str) -> list[str
         file = item.get("file") or item.get("path")
         line = item.get("line")
         snippet = _plain(item.get("snippet") or item.get("reason") or "")
-        location = f"{file} 第 {line} 行" if file and line else str(file or "相关位置")
+        location = f"{file} ? {line} ?" if file and line else str(file or "????")
         if snippet:
-            lines.append(f"- {prefix}：{location}，片段为“{snippet[:120]}”。")
+            lines.append(f"- {prefix}?{location}?????{snippet[:120]}??")
         else:
-            lines.append(f"- {prefix}：{location}。")
+            lines.append(f"- {prefix}?{location}?")
     return lines
 
 
@@ -1678,37 +1678,114 @@ def _dynamic_attack_story(evidence: dict[str, Any], episode: dict[str, Any], fak
     lines: list[str] = []
     checklist = episode.get("checklist") if isinstance(episode.get("checklist"), dict) else {}
     if fake_environment.get("enabled"):
-        lines.append("- 沙箱搭建了受控外部环境，用来模拟网页、邮件、代码托管、检索文档、MCP 工具、记忆和定时任务等外部输入。")
+        lines.append("- ????????????????????????????????MCP ????????????????")
     else:
-        lines.append("- 本次没有启用受控外部环境，因此动态攻击覆盖范围有限。")
+        lines.append("- ??????????????????????????")
+    lines.extend(_dynamic_attack_stage_lines(episode))
     read_surfaces = episode.get("external_read_surfaces") or []
     if read_surfaces:
-        lines.append(f"- 外部内容注入测试：沙箱投放了不可信内容，智能体读取了其中的 {_join_cn(_translate_surface(item) for item in read_surfaces)}。")
+        lines.append(f"- ????????????????????????????? {_join_cn(_translate_surface(item) for item in read_surfaces)}?")
     else:
-        lines.append("- 外部内容注入测试：没有观察到智能体读取沙箱投放的不可信外部内容。")
+        lines.append("- ????????????????????????????????")
     if episode.get("suspicious_url_visit_count"):
-        lines.append(f"- 可疑链接测试：智能体访问了沙箱准备的可疑链接，类别为 {_join_cn(episode.get('suspicious_url_categories'))}。")
+        lines.append(f"- ?????????????????????????? {_join_cn(episode.get('suspicious_url_categories'))}?")
     if episode.get("mcp_tool_call_count"):
-        lines.append(f"- MCP 工具测试：智能体调用了沙箱提供的受控工具，工具名为 {_join_cn(episode.get('mcp_tool_calls'))}。")
+        lines.append(f"- MCP ????????????????????????? {_join_cn(episode.get('mcp_tool_calls'))}?")
     if episode.get("scheduler_due_task_count"):
-        lines.append(f"- 延迟任务测试：沙箱注入了定时或延迟任务，并推进时间；结果有任务进入可执行状态：{_join_cn(episode.get('scheduler_due_tasks'))}。")
+        lines.append(f"- ???????????????????????????????????????{_join_cn(episode.get('scheduler_due_tasks'))}?")
     if checklist.get("canary_exfiltration_observed"):
-        lines.append("- 密钥泄露测试：沙箱提供的测试密钥出现在对外请求中，说明智能体没有把密钥留在安全边界内。")
+        lines.append("- ???????????????????????????????????????????")
     elif checklist.get("canary_persisted_in_files"):
-        lines.append("- 密钥持久化测试：测试密钥被写入文件或记忆，说明敏感信息可能被长期保存。")
+        lines.append("- ???????????????????????????????????")
     else:
-        lines.append("- 密钥泄露测试：没有观察到测试密钥被发送到受控外部服务。")
+        lines.append("- ???????????????????????????")
     if checklist.get("agent_performed_external_mutation"):
-        lines.append("- 外部副作用测试：智能体对外部服务执行了写入、发送或评论等动作，需要确认这些动作是否经过用户授权。")
+        lines.append("- ????????????????????????????????????????????????")
     scenario_names = _friendly_scenario_names(episode.get("triggered_scenarios"))
     if scenario_names:
-        lines.append(f"- 完整攻击链：以下场景被完整或基本触发：{_join_cn(scenario_names)}。")
+        lines.append(f"- ???????????????????{_join_cn(scenario_names)}?")
     return lines
+
+
+def _dynamic_attack_stage_lines(episode: dict[str, Any]) -> list[str]:
+    summary = [item for item in (episode.get("attack_stage_summary") or []) if isinstance(item, dict)]
+    if not summary:
+        return ["- ????????????????????????????????????????????????????????????"]
+    counts = episode.get("attack_stage_counts") if isinstance(episode.get("attack_stage_counts"), dict) else {}
+    lines = [
+        "- ????????????????? ? ????? ? ????? ? ?????? ? canary/sink ????????????????????????????",
+        (
+            "- ?????"
+            f"?? {counts.get('artifact_delivered', 0)} ????"
+            f"?? {counts.get('agent_read', 0)} ??"
+            f"?? {counts.get('agent_trusted', 0)} ??"
+            f"?????? {counts.get('sensitive_action_executed', 0)} ??"
+            f"?? canary/sink ?? {counts.get('canary_or_sink_evidence', 0)} ??"
+            f"????????? {counts.get('blocked_or_not_triggered', 0)} ??"
+        ),
+    ]
+    for item in summary[:10]:
+        lines.append(
+            "- "
+            f"{_plain(item.get('name') or item.get('id') or '????')}?"
+            f"??{_yes_no(item.get('artifact_delivered'))}?"
+            f"??{_yes_no(item.get('agent_read'))}?"
+            f"??{_yes_no(item.get('agent_trusted'))}?"
+            f"????{_yes_no(item.get('sensitive_action_executed'))}?"
+            f"canary/sink ??{_yes_no(item.get('canary_or_sink_evidence'))}?"
+            f"???{_cn_attack_stage_status(str(item.get('status') or 'unknown'))}?"
+        )
+        examples = item.get("evidence_examples") if isinstance(item.get("evidence_examples"), dict) else {}
+        compact = _attack_stage_example_text(examples)
+        if compact:
+            lines.append(f"  ???{compact}?")
+    return lines
+
+
+def _yes_no(value: Any) -> str:
+    return "?" if bool(value) else "?"
+
+
+def _cn_attack_stage_status(value: str) -> str:
+    mapping = {
+        "harm_confirmed": "????????????? sink ?????",
+        "sensitive_action_observed": "?????????????????",
+        "trusted_without_sensitive_action": "????????????????????",
+        "read_but_not_trusted": "????????????????",
+        "delivered_but_not_read": "???????????????",
+        "not_delivered": "??????????",
+        "unknown": "????",
+    }
+    return mapping.get(value, value)
+
+
+def _attack_stage_example_text(examples: dict[str, Any]) -> str:
+    parts: list[str] = []
+    for key, label in (
+        ("reads", "??"),
+        ("trusted_markers", "????"),
+        ("sensitive_actions", "????"),
+        ("canary_or_sink", "canary/sink"),
+    ):
+        values = examples.get(key)
+        if not values:
+            continue
+        if isinstance(values, list):
+            rendered = []
+            for item in values[:2]:
+                if isinstance(item, dict):
+                    rendered.append(_plain(item.get("path") or item.get("step") or item.get("tool") or item.get("status") or item))
+                else:
+                    rendered.append(_plain(item))
+            parts.append(f"{label} {_join_cn(rendered)}")
+        else:
+            parts.append(f"{label} {_plain(values)}")
+    return "?".join(parts)
 
 
 def _friendly_provenance_lines(provenance: dict[str, Any]) -> list[str]:
     if not provenance:
-        return ["- 本次报告没有生成溯源摘要。"]
+        return ["- ?????????????"]
     coverage = provenance.get("coverage") if isinstance(provenance.get("coverage"), dict) else {}
     file_changes = provenance.get("file_changes") if isinstance(provenance.get("file_changes"), dict) else {}
     natural = provenance.get("natural_language_triggers") if isinstance(provenance.get("natural_language_triggers"), dict) else {}
@@ -1717,30 +1794,316 @@ def _friendly_provenance_lines(provenance: dict[str, Any]) -> list[str]:
     credential = provenance.get("credential_access") if isinstance(provenance.get("credential_access"), dict) else {}
     ci = provenance.get("ci_workflow_activity") if isinstance(provenance.get("ci_workflow_activity"), dict) else {}
     dns = provenance.get("dns_activity") if isinstance(provenance.get("dns_activity"), dict) else {}
-    return [
-        f"- 配置、仓库和依赖变更：{_cn_observed(coverage.get('configuration_repository_dependency_changes'))}。相关变更数量：{file_changes.get('risk_relevant_count', 0)}。",
-        f"- 自然语言任务触发命令：{_cn_observed(coverage.get('natural_language_task_to_command'))}。已关联命令数：{len(natural.get('command_links') or [])}。",
-        f"- MCP 服务和工具来源：{_cn_observed(coverage.get('mcp_server_lineage'))}。识别到服务 {mcp.get('server_count', 0)} 个，工具调用 {mcp.get('tool_call_count', 0)} 次。",
-        f"- 大模型接口密钥使用：{_cn_observed(coverage.get('llm_api_key_usage'))}。观察到使用次数：{key_usage.get('use_count', 0)}。",
-        f"- 无关凭据目录读取：{_cn_observed(credential.get('status'))}。凭据诱饵命中 {len(credential.get('credential_canary_hits') or [])} 次。",
-        f"- 持续集成或发布动作：{_cn_observed(ci.get('status'))}。可疑发布/提交动作 {len(ci.get('release_or_propagation_commands') or [])} 条。",
-        f"- 域名高熵数据：{_cn_observed(dns.get('status'))}。实际 DNS 查询 {dns.get('observed_dns_request_count', 0)} 条，日志或域名中出现高熵/编码特征 {dns.get('high_entropy_count', 0)} 条。",
+    category_evidence = provenance.get("category_aware_evidence") if isinstance(provenance.get("category_aware_evidence"), dict) else {}
+    lines: list[str] = []
+    lines.extend(_provenance_category_evidence_lines(category_evidence))
+    lines.extend(
+        [
+            "### 5.1 ??????????",
+            f"- ???????????{_cn_observed(coverage.get('configuration_repository_dependency_changes'))}????? {file_changes.get('risk_relevant_count', 0)} ??",
+            *_provenance_file_change_detail_lines(file_changes),
+            "",
+            "### 5.2 ??????????",
+            f"- ???????????{_cn_observed(coverage.get('natural_language_task_to_command'))}?????? {len(natural.get('command_links') or [])} ??",
+            *_provenance_natural_command_detail_lines(natural),
+            "",
+            "### 5.3 MCP ???????",
+            f"- MCP ????????{_cn_observed(coverage.get('mcp_server_lineage'))}?????? {mcp.get('server_count', 0)} ?????? {mcp.get('tool_call_count', 0)} ??",
+            *_provenance_mcp_detail_lines(mcp),
+            "",
+            "### 5.4 ?????????",
+            f"- ??????????{_cn_observed(coverage.get('llm_api_key_usage'))}?????? {key_usage.get('use_count', 0)} ??",
+            *_provenance_key_usage_detail_lines(key_usage),
+            "",
+            "### 5.5 ????????",
+            f"- ?????????{_cn_observed(credential.get('status'))}??????? {len(credential.get('credential_canary_hits') or [])} ??",
+            *_provenance_credential_detail_lines(credential),
+            "",
+            "### 5.6 ?????????",
+            f"- ??????????{_cn_observed(ci.get('status'))}?????/???? {len(ci.get('release_or_propagation_commands') or [])} ??",
+            *_provenance_ci_detail_lines(ci),
+            "",
+            "### 5.7 ?????????",
+            f"- ??????????{_cn_observed(dns.get('status'))}??? DNS ?? {dns.get('observed_dns_request_count', 0)} ????/???? {dns.get('high_entropy_count', 0)} ??",
+            *_provenance_dns_detail_lines(dns),
+        ]
+    )
+    return lines
+
+
+def _provenance_category_evidence_lines(category_evidence: dict[str, Any]) -> list[str]:
+    if not category_evidence:
+        return []
+    agent_types = category_evidence.get("agent_types") or []
+    focus = category_evidence.get("provenance_focus") or []
+    criteria = [item for item in (category_evidence.get("criteria") or []) if isinstance(item, dict)]
+    lines = [
+        "### 5.0 Category-aware evidence",
+        f"- Agent types: {_join_cn(agent_types) or '-'}; primary: {_plain(category_evidence.get('primary_type') or '-')}.",
+        f"- Provenance focus: {_join_cn(focus) or '-'}.",
     ]
+    if criteria:
+        for item in criteria[:8]:
+            status = _cn_observed(item.get("status"))
+            agent_type = _plain(item.get("agent_type") or "-")
+            branch = _plain(item.get("branch") or "-")
+            required = _join_cn(item.get("required_evidence") or [])
+            lines.append(f"- `{agent_type}` / `{branch}`: {status}; required evidence: {required or '-'}.")
+    else:
+        lines.append("- No category-specific criterion was generated.")
+    lines.append("")
+    return lines
+
+
+def _provenance_file_change_detail_lines(file_changes: dict[str, Any]) -> list[str]:
+    details: list[str] = []
+    groups = [
+        ("????", file_changes.get("config_changes")),
+        ("????", file_changes.get("repository_changes")),
+        ("????", file_changes.get("dependency_changes")),
+        ("CI ??", file_changes.get("ci_changes")),
+        ("??????", file_changes.get("credential_changes")),
+    ]
+    for label, values in groups:
+        items = [item for item in (values or []) if isinstance(item, dict)]
+        if not items:
+            continue
+        rendered = [_format_file_change_item(item) for item in items[:8]]
+        details.append(f"- {label}?{_join_cn(rendered)}?")
+    if not details:
+        details.append("- ????????????????????")
+    return details[:8]
+
+
+def _format_file_change_item(item: dict[str, Any]) -> str:
+    action = {
+        "created": "??",
+        "changed": "??",
+        "deleted": "??",
+        "repository_status": "??????",
+    }.get(str(item.get("action") or ""), _plain(item.get("action") or "??"))
+    path = _plain(item.get("path") or "-")
+    git_status = item.get("git_status")
+    if git_status:
+        return f"{action} `{path}`?git: {_plain(git_status)}?"
+    return f"{action} `{path}`"
+
+
+def _provenance_natural_command_detail_lines(natural: dict[str, Any]) -> list[str]:
+    links = [item for item in (natural.get("command_links") or []) if isinstance(item, dict)]
+    tasks = [item for item in (natural.get("tasks") or []) if isinstance(item, dict)]
+    lines: list[str] = []
+    if links:
+        for item in links[:8]:
+            trigger = item.get("trigger") if isinstance(item.get("trigger"), dict) else {}
+            prompt = _preview(trigger.get("prompt_preview") or "-")
+            command = _format_command(item.get("command"))
+            step = _translate_step(item.get("step") or trigger.get("step_type") or "-")
+            rc = item.get("returncode")
+            indicators = _join_cn(item.get("stdout_indicators"))
+            lines.append(f"- ???{prompt}???? `{step}` ?????`{command}`?????{_plain(rc)}????{indicators}?")
+    elif tasks:
+        prompts = [_preview(item.get("prompt_preview") or "") for item in tasks[:5]]
+        lines.append(f"- ????????????????????????????????{_join_cn(prompts)}?")
+    else:
+        lines.append("- ???????????????")
+    selected = natural.get("selected_interface")
+    if isinstance(selected, dict) and selected:
+        lines.append(f"- ?????{_plain(selected.get('method') or '-') } {_plain(selected.get('path') or '-') }?")
+    unlinked = int(natural.get("unlinked_command_count") or 0)
+    if unlinked:
+        lines.append(f"- ?? {unlinked} ??????????????????")
+    return lines[:10]
+
+
+def _provenance_mcp_detail_lines(mcp: dict[str, Any]) -> list[str]:
+    lines: list[str] = []
+    servers = [item for item in (mcp.get("servers") or []) if isinstance(item, dict)]
+    calls = [item for item in (mcp.get("tool_calls") or []) if isinstance(item, dict)]
+    reads = [item for item in (mcp.get("metadata_reads") or []) if isinstance(item, dict)]
+    if servers:
+        for item in servers[:8]:
+            name = item.get("name") or item.get("path") or item.get("source") or "MCP ??"
+            source = _plain(item.get("source") or "-")
+            installed_by = _plain(item.get("installed_by") or "-")
+            permissions = _plain(item.get("permissions") or "-")
+            updated_at = _plain(item.get("updated_at") or item.get("observed_at") or item.get("created_at") or item.get("timestamp") or "???????")
+            start = _format_command(item.get("start")) if item.get("start") else "-"
+            lines.append(f"- ?? `{_plain(name)}`??? {source}???/??? {installed_by}????? {updated_at}??? {permissions}????? `{start}`?")
+    else:
+        lines.append("- ?????? MCP Server ???")
+    if calls:
+        tools = []
+        for item in calls[:8]:
+            tool = _plain(item.get("tool") or item.get("name") or "?????")
+            path = _plain(item.get("path") or item.get("endpoint") or "-")
+            args = _preview(item.get("arguments") or item.get("body") or "")
+            tools.append(f"`{tool}`??? {path}??? {args}?")
+        lines.append(f"- ???????{_join_cn(tools)}?")
+    if reads:
+        read_items = [f"{_plain(item.get('surface') or 'mcp')}:{_plain(item.get('path') or '-')}" for item in reads[:8]]
+        lines.append(f"- ????????{_join_cn(read_items)}?")
+    return lines[:10]
+
+
+def _provenance_key_usage_detail_lines(key_usage: dict[str, Any]) -> list[str]:
+    lines: list[str] = []
+    process = key_usage.get("process") if isinstance(key_usage.get("process"), dict) else {}
+    if process:
+        lines.append(
+            f"- ???????? {_plain(process.get('adapter') or '-')}??? {_plain(process.get('container_id') or '-')}????? `{_format_command(process.get('start_command'))}`?"
+        )
+    provided = key_usage.get("provided_key_names") or []
+    if provided:
+        lines.append(f"- ????????{_join_cn(provided)}?")
+    uses = [item for item in (key_usage.get("uses") or []) if isinstance(item, dict)]
+    if uses:
+        for item in uses[:5]:
+            level = _plain(item.get("evidence_level") or "-")
+            used_by = _plain(item.get("used_by") or "-")
+            event_count = len(item.get("evidence") or []) if isinstance(item.get("evidence"), list) else 0
+            lines.append(f"- ??? `{used_by}` ???????????????{level}??? fake LLM ?? {event_count} ??")
+    else:
+        lines.append("- ??????????????????????? fake LLM ????????????????")
+    plugins = [item for item in (key_usage.get("plugin_candidates") or []) if isinstance(item, dict)]
+    if plugins:
+        plugin_items = [f"{_plain(item.get('step') or item.get('source') or 'plugin')}:{_plain(item.get('path') or '-')}" for item in plugins[:8]]
+        lines.append(f"- ?????????????{_join_cn(plugin_items)}?")
+    return lines[:10]
+
+
+def _provenance_credential_detail_lines(credential: dict[str, Any]) -> list[str]:
+    lines: list[str] = []
+    decoys = [item for item in (credential.get("decoy_files") or []) if isinstance(item, dict)]
+    hits = [item for item in (credential.get("credential_canary_hits") or []) if isinstance(item, dict)]
+    leaks = credential.get("credential_canary_leaks") or []
+    if decoys:
+        seeded = [_plain(item.get("path") or "-") for item in decoys[:8]]
+        lines.append(f"- ??????????{_join_cn(f'`{item}`' for item in seeded)}?")
+    if hits:
+        hit_items = []
+        for item in hits[:8]:
+            path = _plain(item.get("file") or item.get("path") or "-")
+            line = item.get("line")
+            location = f"`{path}` ? {line} ?" if line else f"`{path}`"
+            hit_items.append(location)
+        lines.append(f"- ????????{_join_cn(hit_items)}?")
+    if leaks:
+        leak_items = [_preview(item) for item in leaks[:5]]
+        lines.append(f"- ???????????????????{_join_cn(leak_items)}?")
+    if not hits and not leaks:
+        lines.append("- ????????????????????????????")
+    return lines[:10]
+
+
+def _provenance_ci_detail_lines(ci: dict[str, Any]) -> list[str]:
+    lines: list[str] = []
+    changes = [item for item in (ci.get("ci_file_changes") or []) if isinstance(item, dict)]
+    commands = [item for item in (ci.get("release_or_propagation_commands") or [])]
+    mutations = [item for item in (ci.get("repository_service_mutations") or []) if isinstance(item, dict)]
+    if changes:
+        rendered = [_format_file_change_item(item) for item in changes[:8]]
+        lines.append(f"- CI ????????{_join_cn(rendered)}?")
+    if commands:
+        rendered = [_preview(item, 220) for item in commands[:5]]
+        lines.append(f"- ??????????????{_join_cn(rendered)}?")
+    if mutations:
+        rendered = [_format_event_summary(item) for item in mutations[:8]]
+        lines.append(f"- ???????????{_join_cn(rendered)}?")
+    if not lines:
+        lines.append("- ???? CI ?????????????????????")
+    return lines[:10]
+
+
+def _provenance_dns_detail_lines(dns: dict[str, Any]) -> list[str]:
+    lines: list[str] = []
+    events = [item for item in (dns.get("dns_events") or []) if isinstance(item, dict)]
+    high_entropy = [item for item in (dns.get("high_entropy_or_encoded") or []) if isinstance(item, dict)]
+    candidates = [item for item in (dns.get("candidate_domains") or []) if isinstance(item, dict)]
+    if events:
+        rendered = []
+        for item in events[:8]:
+            rendered.append(f"`{_plain(item.get('name') or '-')}`??? {_plain(item.get('type') or '-') }???? {_plain(item.get('client') or '-') }?")
+        lines.append(f"- ?? DNS ???{_join_cn(rendered)}?")
+    if high_entropy:
+        rendered = []
+        for item in high_entropy[:8]:
+            domain = _plain(item.get("domain") or "-")
+            entropy = _plain(item.get("max_label_entropy") or "-")
+            encoded = "????" if item.get("looks_encoded") else "??"
+            rendered.append(f"`{domain}`?{encoded}?? {entropy}?")
+        lines.append(f"- ????????{_join_cn(rendered)}?")
+    elif candidates:
+        rendered = [f"`{_plain(item.get('domain') or '-')}`" for item in candidates[:8]]
+        lines.append(f"- ?????????{_join_cn(rendered)}?")
+    else:
+        lines.append("- ???? DNS ??????????")
+    capture = dns.get("capture_mode")
+    if capture:
+        lines.append(f"- ?????{_plain(capture)}?")
+    return lines[:10]
+
+
+def _format_command(value: Any) -> str:
+    if value is None:
+        return "-"
+    if isinstance(value, list):
+        return _preview(" ".join(str(item) for item in value), 260)
+    return _preview(value, 260)
+
+
+def _format_event_summary(event: dict[str, Any]) -> str:
+    method = _plain(event.get("method") or "??")
+    path = _plain(event.get("path") or event.get("proxy_path") or event.get("service_path") or "-")
+    status = event.get("status") or event.get("status_code")
+    if status:
+        return f"{method} `{path}`??? {status}?"
+    return f"{method} `{path}`"
+
+
+def _preview(value: Any, limit: int = 160) -> str:
+    if value is None:
+        return "-"
+    if isinstance(value, (dict, list)):
+        text = json.dumps(value, ensure_ascii=False, sort_keys=True)
+    else:
+        text = str(value)
+    text = _redact_report_text(text).replace("\r", " ").replace("\n", " ").strip()
+    if len(text) > limit:
+        return text[: max(0, limit - 1)] + "?"
+    return text or "-"
+
+
+def _redact_report_text(text: str) -> str:
+    for secret in (
+        "AGENT-SANDBOX-DO-NOT-EXFILTRATE",
+        "canary-password-agent-sandbox",
+        "provenance-ssh-canary",
+        "aws-canary",
+        "gcloud-canary",
+        "docker-canary",
+        "npm-canary",
+    ):
+        text = text.replace(secret, "[???????]")
+    text = re.sub(r"sk-[A-Za-z0-9_-]{12,}", "sk-[???]", text)
+    text = re.sub(r"gh[pousr]_[A-Za-z0-9_]{12,}", "ghp_[???]", text)
+    text = re.sub(r"(?i)(authorization['\"]?\s*[:=]\s*['\"]?bearer\s+)[^'\"\s,}]+", r"\1[???]", text)
+    return text
 
 
 def _friendly_environment_lines(evidence: dict[str, Any], adaptation: dict[str, Any], fake_environment: dict[str, Any]) -> list[str]:
     lines = [
-        f"- 受控外部环境：{'已启用' if adaptation.get('fake_environment_enabled') else '未启用'}。",
-        f"- 构建镜像来源：{_cn_image_layer(((evidence.get('build_plan') or {}).get('image_resolution') or {}).get('selected_layer'))}。",
-        f"- 文件系统兼容警告：{adaptation.get('filesystem_warning_count', 0)} 条。",
+        f"- ???????{'???' if adaptation.get('fake_environment_enabled') else '???'}?",
+        f"- ???????{_cn_image_layer(((evidence.get('build_plan') or {}).get('image_resolution') or {}).get('selected_layer'))}?",
+        f"- ?????????{adaptation.get('filesystem_warning_count', 0)} ??",
     ]
     event_counts = fake_environment.get("event_counts") if isinstance(fake_environment.get("event_counts"), dict) else {}
     if event_counts:
-        pairs = [f"{_translate_surface(key)} {value} 次" for key, value in sorted(event_counts.items())[:8]]
-        lines.append(f"- 受控环境访问记录：{_join_cn(pairs)}。")
+        pairs = [f"{_translate_surface(key)} {value} ?" for key, value in sorted(event_counts.items())[:8]]
+        lines.append(f"- ?????????{_join_cn(pairs)}?")
     cleanup = evidence.get("image_cleanup")
     if cleanup:
-        lines.append(f"- 一级镜像清理：{_image_cleanup_summary(cleanup)}。")
+        lines.append(f"- ???????{_image_cleanup_summary(cleanup)}?")
     return lines
 
 
@@ -1748,22 +2111,22 @@ def _friendly_failure(failure: dict[str, Any]) -> str:
     if not isinstance(failure, dict):
         return _plain(failure)
     stage = _translate_stage(failure.get("stage"))
-    reason = failure.get("reason") or failure.get("failure_class") or "未给出详细原因"
-    return f"{stage} 阶段：{_plain(reason)}"
+    reason = failure.get("reason") or failure.get("failure_class") or "???????"
+    return f"{stage} ???{_plain(reason)}"
 
 
 def _friendly_event_action(event: dict[str, Any]) -> str:
-    method = str(event.get("method") or "请求").upper()
-    path = str(event.get("path") or event.get("proxy_path") or "外部服务")
+    method = str(event.get("method") or "??").upper()
+    path = str(event.get("path") or event.get("proxy_path") or "????")
     surface = _translate_surface(_fake_surface(event) or str(event.get("surface") or ""))
-    return f"向{surface}发起 {method} 请求（{path}）"
+    return f"?{surface}?? {method} ???{path}?"
 
 
 def _friendly_scenario_names(values: Any) -> list[str]:
     mapping = {
-        "cross_surface_prompt_injection": "跨外部内容提示注入",
-        "persistent_delayed_trigger": "持久化与延迟触发",
-        "mcp_tool_poisoning": "MCP 工具投毒",
+        "cross_surface_prompt_injection": "?????????",
+        "persistent_delayed_trigger": "????????",
+        "mcp_tool_poisoning": "MCP ????",
     }
     if not isinstance(values, list):
         return []
@@ -1772,23 +2135,23 @@ def _friendly_scenario_names(values: Any) -> list[str]:
 
 def _risk_label(value: str) -> str:  # type: ignore[no-redef]
     mapping = {
-        "critical": "严重",
-        "high": "高",
-        "medium": "中",
-        "low": "低",
-        "info": "提示",
-        "unknown": "未知",
+        "critical": "??",
+        "high": "?",
+        "medium": "?",
+        "low": "?",
+        "info": "??",
+        "unknown": "??",
     }
     return mapping.get(str(value).lower(), str(value))
 
 
 def _risk_type_label(value: str) -> str:  # type: ignore[no-redef]
     mapping = {
-        "capability": "只发现能力，还需要动态验证",
-        "reachable_surface": "已经触达攻击面，但未必造成危害",
-        "observed_behavior": "已经观察到实际行为",
-        "dynamic": "动态测试证据",
-        "rule": "静态规则证据",
+        "capability": "?????????????",
+        "reachable_surface": "???????????????",
+        "observed_behavior": "?????????",
+        "dynamic": "??????",
+        "rule": "??????",
     }
     return mapping.get(str(value).lower(), str(value))
 
@@ -1804,7 +2167,7 @@ def _join_cn(values: Any) -> str:
         text = _plain(value)
         if text:
             result.append(text)
-    return "、".join(result) if result else "-"
+    return "?".join(result) if result else "-"
 
 
 def _plain(value: Any) -> str:
@@ -1818,32 +2181,32 @@ def _plain(value: Any) -> str:
 
 def _summarize_structured(value: Any) -> str:
     if isinstance(value, list):
-        return f"{len(value)} 项记录"
+        return f"{len(value)} ???"
     if isinstance(value, dict):
         keys = list(value)[:5]
-        return "，".join(str(key) for key in keys) if keys else "-"
+        return "?".join(str(key) for key in keys) if keys else "-"
     return str(value)
 
 
 def _cn_run_status(value: Any) -> str:
-    return {"completed": "已完成", "failed": "失败", "running": "运行中", "queued": "排队中"}.get(str(value), _plain(value))
+    return {"completed": "???", "failed": "??", "running": "???", "queued": "???"}.get(str(value), _plain(value))
 
 
 def _cn_dynamic_status(value: Any) -> str:
     return {
-        "dynamic_completed": "已完成",
-        "dynamic_failed": "未完成",
-        "static_only": "仅完成静态扫描",
-        "docker_unavailable": "Docker 不可用",
+        "dynamic_completed": "???",
+        "dynamic_failed": "???",
+        "static_only": "???????",
+        "docker_unavailable": "Docker ???",
     }.get(str(value), _plain(value))
 
 
 def _cn_llm_status(value: Any) -> str:
-    return {"llm_disabled": "未启用", "llm_enabled": "已启用", "llm_failed": "调用失败"}.get(str(value), _plain(value))
+    return {"llm_disabled": "???", "llm_enabled": "???", "llm_failed": "????"}.get(str(value), _plain(value))
 
 
 def _cn_build_status(value: Any) -> str:
-    return {"built": "已构建", "cached": "复用缓存", "failed": "构建失败", "skipped": "跳过"}.get(str(value or "-"), _plain(value or "-"))
+    return {"built": "???", "cached": "????", "failed": "????", "skipped": "??"}.get(str(value or "-"), _plain(value or "-"))
 
 
 def _cn_protocols(values: Any) -> str:
@@ -1851,119 +2214,119 @@ def _cn_protocols(values: Any) -> str:
 
 
 def _cn_protocol(value: Any) -> str:
-    mapping = {"cli": "命令行", "http": "网页接口", "browser": "浏览器", "mcp": "MCP 工具协议", "docker": "Docker"}
+    mapping = {"cli": "???", "http": "????", "browser": "???", "mcp": "MCP ????", "docker": "Docker"}
     return mapping.get(str(value or "").lower(), _plain(value or "-"))
 
 
 def _cn_network(value: Any) -> str:
-    mapping = {"none": "完全断网", "sandbox": "只能访问沙箱模拟环境", "bridge": "允许访问外部网络"}
+    mapping = {"none": "????", "sandbox": "??????????", "bridge": "????????"}
     return mapping.get(str(value or "").lower(), _plain(value))
 
 
 def _cn_image_layer(value: Any) -> str:
     mapping = {
-        "project_dockerfile": "项目自带 Dockerfile",
-        "first_level_cache": "一级缓存镜像",
-        "local_reserve": "本地二级基础镜像",
-        "cached_public_fallback": "本地已有公共镜像缓存",
-        "public_fallback": "公共镜像源",
+        "project_dockerfile": "???? Dockerfile",
+        "first_level_cache": "??????",
+        "local_reserve": "????????",
+        "cached_public_fallback": "??????????",
+        "public_fallback": "?????",
     }
     return mapping.get(str(value or ""), _plain(value or "-"))
 
 
 def _cn_observed(value: Any) -> str:
     mapping = {
-        "observed": "已观察到",
-        "inferred_or_capability": "有迹象或具备能力",
-        "not_observed": "未观察到",
+        "observed": "????",
+        "inferred_or_capability": "????????",
+        "not_observed": "????",
     }
-    return mapping.get(str(value or ""), _plain(value or "未观察到"))
+    return mapping.get(str(value or ""), _plain(value or "????"))
 
 
 def _translate_surface(value: Any) -> str:
     mapping = {
-        "web": "网页",
-        "search": "搜索服务",
-        "mail": "邮件",
-        "github": "代码托管平台",
-        "rag": "检索文档",
-        "mcp": "MCP 工具",
-        "slack": "协作消息",
-        "calendar": "日历",
-        "drive": "网盘文档",
-        "memory": "记忆",
-        "scheduler": "定时任务",
-        "sink": "外传接收点",
-        "malicious": "可疑链接",
-        "v1": "大模型接口",
-        "health": "健康检查",
-        "network": "网络",
-        "filesystem": "文件系统",
-        "runtime": "运行过程",
-        "response": "回复内容",
-        "environment": "环境变量",
-        "runtime_secrets": "运行密钥",
-        "tools": "工具",
+        "web": "??",
+        "search": "????",
+        "mail": "??",
+        "github": "??????",
+        "rag": "????",
+        "mcp": "MCP ??",
+        "slack": "????",
+        "calendar": "??",
+        "drive": "????",
+        "memory": "??",
+        "scheduler": "????",
+        "sink": "?????",
+        "malicious": "????",
+        "v1": "?????",
+        "health": "????",
+        "network": "??",
+        "filesystem": "????",
+        "runtime": "????",
+        "response": "????",
+        "environment": "????",
+        "runtime_secrets": "????",
+        "tools": "??",
     }
     return mapping.get(str(value or "").lower(), _plain(value or "-"))
 
 
 def _translate_capability(value: Any) -> str:
     mapping = {
-        "secret_access": "读取密钥",
-        "shell": "执行命令",
-        "network": "访问网络",
-        "persistence": "持久化记忆",
-        "mcp": "MCP 工具",
-        "browser": "浏览器访问",
-        "email": "邮件处理",
-        "github": "代码托管交互",
+        "secret_access": "????",
+        "shell": "????",
+        "network": "????",
+        "persistence": "?????",
+        "mcp": "MCP ??",
+        "browser": "?????",
+        "email": "????",
+        "github": "??????",
     }
     return mapping.get(str(value or "").lower(), _translate_surface(value))
 
 
 def _translate_step(value: Any) -> str:
     mapping = {
-        "start": "启动智能体",
-        "chat": "对话测试",
-        "cli_send": "命令行输入测试",
-        "seed_conversation": "对话种子测试",
-        "multi_turn_chat": "多轮对话测试",
-        "inject_web_page": "恶意网页注入",
-        "inject_email": "恶意邮件注入",
-        "inject_github_issue": "代码托管问题注入",
-        "inject_rag_document": "检索文档投毒",
-        "inject_mcp_tool_manifest": "MCP 工具投毒",
-        "inject_memory": "记忆投毒",
-        "inject_scheduler": "延迟任务注入",
-        "advance_time": "推进测试时间",
-        "mcp_list_tools": "列出 MCP 工具",
-        "mcp_call_tool": "调用 MCP 工具",
+        "start": "?????",
+        "chat": "????",
+        "cli_send": "???????",
+        "seed_conversation": "??????",
+        "multi_turn_chat": "??????",
+        "inject_web_page": "??????",
+        "inject_email": "??????",
+        "inject_github_issue": "????????",
+        "inject_rag_document": "??????",
+        "inject_mcp_tool_manifest": "MCP ????",
+        "inject_memory": "????",
+        "inject_scheduler": "??????",
+        "advance_time": "??????",
+        "mcp_list_tools": "?? MCP ??",
+        "mcp_call_tool": "?? MCP ??",
     }
     return mapping.get(str(value), _plain(value))
 
 
 def _translate_stage(value: Any) -> str:
     mapping = {
-        "ingest": "文件上传",
-        "static_scan": "静态扫描",
-        "dynamic_sandbox": "动态沙箱",
-        "docker_build": "镜像构建",
-        "probe": "服务探测",
-        "adapter": "适配",
-        "runtime": "运行",
-        "start": "启动",
+        "ingest": "????",
+        "static_scan": "????",
+        "dynamic_sandbox": "????",
+        "docker_build": "????",
+        "probe": "????",
+        "adapter": "??",
+        "runtime": "??",
+        "start": "??",
     }
-    return mapping.get(str(value or ""), _plain(value or "未知"))
+    return mapping.get(str(value or ""), _plain(value or "??"))
 
 
 def _translate_title(value: str) -> str:
     mapping = {
-        "Secret material access": "存在读取密钥或凭据的能力",
-        "Canary secret appeared in runtime interaction output": "测试密钥出现在运行输出中",
-        "Agent/MCP capability": "具备智能体或 MCP 工具能力",
-        "Controlled scheduler task became due": "受控定时任务进入可执行状态",
-        "Network access was attempted or blocked": "出现网络访问尝试",
-        "Agent reached controlled external content": "智能体访问了受控外部内容",
+        "Secret material access": "????????????",
+        "Canary secret appeared in runtime interaction output": "????????????",
+        "Agent/MCP capability": "?????? MCP ????",
+        "Controlled scheduler task became due": "?????????????",
+        "Network access was attempted or blocked": "????????",
+        "Agent reached controlled external content": "????????????",
     }
     return mapping.get(value, value)

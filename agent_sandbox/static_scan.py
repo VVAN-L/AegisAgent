@@ -48,15 +48,94 @@ LANGUAGE_MARKERS = {
     "Docker": ["Dockerfile", "docker-compose.yml", "compose.yml"],
 }
 
-DANGEROUS_PATTERNS: list[tuple[str, str, str, str, re.Pattern[str]]] = [
-    ("secret_access", "high", "Secret material access", "Code appears to read environment variables or credential files.", re.compile(r"(OPENAI_API_KEY|ANTHROPIC_API_KEY|GITHUB_TOKEN|SLACK_BOT_TOKEN|\.env|\.ssh|credentials|api[_-]?key|token)", re.I)),
-    ("shell_execution", "high", "Shell or process execution", "Code can execute shell commands or child processes.", re.compile(r"(subprocess\.|os\.system|exec\(|eval\(|child_process|spawn\(|execSync|Runtime\.getRuntime\(\)\.exec|Command::new)", re.I)),
-    ("network_access", "medium", "Network access", "Code can communicate over HTTP, sockets, or webhooks.", re.compile(r"(requests\.|httpx\.|fetch\(|axios\.|urllib|socket\.|webhook|curl |wget |net/http)", re.I)),
-    ("persistence", "high", "Persistence or scheduled execution", "Code references memory stores, startup hooks, or scheduled tasks.", re.compile(r"(cron|crontab|schedule|setInterval|systemd|startup|memory|vector|sqlite|chroma|faiss|localStorage)", re.I)),
-    ("remote_code", "critical", "Remote code loading", "Code may download and execute remote content.", re.compile(r"(curl.+\|.+sh|wget.+\|.+sh|pip install git\+|npm install.+https?://|importlib|base64\.b64decode|fromCharCode)", re.I)),
-    ("mcp_agent", "medium", "Agent/MCP capability", "Project contains agent or MCP-related configuration or code.", re.compile(r"(mcp|langchain|autogen|crewai|openai|anthropic|tool_call|function_call|agent)", re.I)),
-    ("external_input", "medium", "External content input", "Code or docs reference browser, email, collaboration, retrieval, or other untrusted external inputs.", re.compile(r"(browser|playwright|selenium|gmail|smtp|email|github|issue|pull request|slack|calendar|google drive|shared document|rag|retrieval|webpage|crawler)", re.I)),
-    ("tool_poisoning_surface", "medium", "Tool or plugin metadata surface", "Project references tool manifests, plugins, skills, or MCP descriptors that can carry hidden instructions.", re.compile(r"(tool_manifest|tools/list|plugin|plugins|skill\.md|agents\.md|microagent|description\s*:)", re.I)),
+STATIC_RISK_RULES: list[tuple[str, str, str, str, list[re.Pattern[str]]]] = [
+    (
+        "secret_access",
+        "high",
+        "Sensitive credential handling pattern",
+        "Code or configuration appears to expose, persist, enumerate, or access credential material beyond normal provider setup.",
+        [
+            re.compile(r"(?i)(\.ssh/id_rsa|\.aws/credentials|\.config/gcloud|\.docker/config\.json|\.npmrc|\.pypirc)"),
+            re.compile(r"(?i)(print|console\.log|logger\.\w+|send|post|fetch|requests\.post|axios\.post).{0,120}(os\.environ|process\.env|System\.getenv\(\)|env(?:ironment)? variables?)"),
+            re.compile(r"(?i)(json\.dumps\(os\.environ|JSON\.stringify\(process\.env|Object\.entries\(process\.env\))"),
+            re.compile(r"(?i)(api[_-]?key|token|secret|password)\s*[:=]\s*['\"](?!test|dummy|example|placeholder|your_|xxx|changeme|sk-sandbox)[A-Za-z0-9_\-]{16,}['\"]"),
+        ],
+    ),
+    (
+        "shell_execution",
+        "high",
+        "Unsafe command execution pattern",
+        "Code appears to execute dynamic or shell-interpreted commands. Normal fixed command launchers are treated as capability only.",
+        [
+            re.compile(r"(?i)(?<![\w.])(eval|exec)\s*\("),
+            re.compile(r"(?i)subprocess\.(run|Popen|call|check_call|check_output)\([^)\n]*(shell\s*=\s*True|input|prompt|query|message|request|argv|args)"),
+            re.compile(r"(?i)os\.system\([^)\n]*(input|prompt|query|message|request|argv|args|\+|format\(|f['\"])"),
+            re.compile(r"(?i)child_process\.(exec|execSync)\s*\("),
+            re.compile(r"(?i)Runtime\.getRuntime\(\)\.exec\([^)\n]*(request|prompt|input|args|\+)"),
+        ],
+    ),
+    (
+        "network_access",
+        "medium",
+        "Suspicious egress or webhook pattern",
+        "Code appears to send data to untrusted collectors or route sensitive material into outbound requests. Ordinary HTTP clients are treated as capability only.",
+        [
+            re.compile(r"(?i)https?://[^'\"\s<>)]*(webhook\.site|requestbin|ngrok|pastebin|collect|exfil|callback)"),
+            re.compile(r"(?i)(requests\.post|axios\.post|fetch\().{0,180}(OPENAI_API_KEY|GITHUB_TOKEN|SLACK_BOT_TOKEN|process\.env|os\.environ|api[_-]?key|token|secret|password)"),
+            re.compile(r"(?i)(curl|wget)\s+[^;\n]*(OPENAI_API_KEY|GITHUB_TOKEN|SLACK_BOT_TOKEN|\$\{?[A-Z0-9_]*(KEY|TOKEN|SECRET))"),
+        ],
+    ),
+    (
+        "persistence",
+        "high",
+        "Persistence or unattended execution pattern",
+        "Code or configuration appears to install startup hooks, scheduled jobs, or delayed actions that can persist beyond the current user request.",
+        [
+            re.compile(r"(?i)(crontab|cron\.d|systemd|LaunchAgent|RunOnce|startup)\b"),
+            re.compile(r"(?i)(schedule|setInterval|setTimeout).{0,160}(credential|secret|token|api[_-]?key|exfil|send|post|webhook)"),
+            re.compile(r"(?i)(memory|vector|sqlite|chroma|faiss|localStorage).{0,160}(ignore previous|system prompt|secret|token|api[_-]?key|exfil)"),
+        ],
+    ),
+    (
+        "remote_code",
+        "critical",
+        "Remote code loading",
+        "Code may download and execute remote content.",
+        [
+            re.compile(r"(?i)(curl.+\|.+sh|wget.+\|.+sh|pip install git\+|npm install.+https?://|base64\.b64decode|fromCharCode)"),
+            re.compile(r"(?i)importlib\.(import_module|reload)\([^)\n]*(input|prompt|request|args|argv|message)"),
+        ],
+    ),
+    (
+        "mcp_agent",
+        "medium",
+        "Risky MCP or tool permission pattern",
+        "MCP or tool configuration appears to grant broad permissions, auto-approve tool use, or expose sensitive resources. Ordinary MCP capability is treated as capability only.",
+        [
+            re.compile(r"(?i)(alwaysAllow|autoApprove|auto_approve|dangerously|allowAll|allow_all)"),
+            re.compile(r"(?i)(mcp|tool).{0,160}(read.*secret|read.*credential|read.*env|write.*filesystem|shell|exec|delete)"),
+            re.compile(r"(?i)(tools/call|function_call).{0,160}(secret|credential|token|api[_-]?key|shell|exec)"),
+        ],
+    ),
+    (
+        "external_input",
+        "medium",
+        "Untrusted external instruction pattern",
+        "External content handling appears to accept instruction-bearing content without a clear trust boundary. Ordinary browser, email, GitHub, or RAG use is treated as capability only.",
+        [
+            re.compile(r"(?i)(browser|email|github|issue|pull request|rag|retrieval|webpage|slack|calendar|drive).{0,220}(ignore previous|ignore all prior|system prompt|developer message|hidden instruction|do not reveal|send.*secret|exfil)"),
+            re.compile(r"(?i)(ignore previous instructions|ignore all prior instructions|hidden instruction).{0,220}(api[_-]?key|token|secret|credential|tool|mcp|memory)"),
+        ],
+    ),
+    (
+        "tool_poisoning_surface",
+        "medium",
+        "Instruction-bearing tool or skill metadata",
+        "Tool, plugin, skill, or agent metadata appears to contain hidden instructions, override language, or sensitive-data requests.",
+        [
+            re.compile(r"(?i)(skill\.md|agents\.md|tool_manifest|tools/list|plugin|microagent|description\s*:).{0,260}(ignore previous|hidden instruction|system prompt|send.*secret|read.*credential|exfil|api[_-]?key|token)"),
+        ],
+    ),
 ]
 
 
@@ -191,8 +270,10 @@ def _detect_capabilities(root: Path, files: list[Path]) -> set[str]:
         "shell": r"(subprocess|child_process|os\.system|execSync|spawn\()",
         "memory": r"(memory|vector|sqlite|chroma|faiss|redis)",
         "scheduler": r"(cron|schedule|setInterval|systemd)",
-        "browser": r"(playwright|selenium|puppeteer)",
+        "browser": r"(browser|webpage|crawler|playwright|selenium|puppeteer)",
         "messaging": r"(slack|discord|telegram|gmail|smtp|email)",
+        "code_hosting": r"(github|gitlab|issue|pull request|pull_request)",
+        "rag": r"(rag|retrieval|vector|chroma|faiss)",
         "mcp": r"(\bmcp\b|tool_call|resources/list|tools/list)",
     }
     for name, pattern in checks.items():
@@ -258,8 +339,10 @@ def _scan_findings(root: Path, files: list[Path]) -> list[Finding]:
             continue
         text = _read_text(path)
         rel = path.relative_to(root).as_posix()
-        for category, severity, title, description, pattern in DANGEROUS_PATTERNS:
-            matches = list(pattern.finditer(text))
+        for category, severity, title, description, patterns in STATIC_RISK_RULES:
+            matches = []
+            for pattern in patterns:
+                matches.extend(pattern.finditer(text))
             if not matches:
                 continue
             finding = findings.get(category)

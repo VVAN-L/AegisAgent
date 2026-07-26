@@ -3,8 +3,9 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from agent_sandbox import sandbox
-from agent_sandbox.adapters import AdapterCandidate
+from agent_sandbox import deployment, sandbox
+from agent_sandbox.main import _select_failure_field
+from agent_sandbox.adapters import AdapterCandidate, detect_adapters
 from agent_sandbox.deployment import BuildOptions, BuildPlan, BuildResult
 from agent_sandbox.real_services import RealServicePreset, selected_real_service_presets, write_real_service_plan
 from agent_sandbox.schemas import AttackPlan, AttackStep, ProjectProfile
@@ -36,6 +37,35 @@ def test_python_runtime_keeps_default_memory_limit() -> None:
     )
 
     assert sandbox._runtime_memory(adapter) == "768m"
+
+
+def test_build_result_replacement_keeps_informative_failures() -> None:
+    failed = {"status": "failed", "failure_class": "unknown_build_failure", "logs": [{"step": "docker_build"}]}
+    skipped = {"status": "skipped", "failure_class": "unsupported_project", "logs": []}
+    built = {"status": "built", "image": "agent-sandbox-build:test", "logs": [{"step": "docker_build"}]}
+
+    assert sandbox._should_replace_build_result(None, skipped)
+    assert sandbox._should_replace_build_result(skipped, failed)
+    assert not sandbox._should_replace_build_result(failed, skipped)
+    assert sandbox._should_replace_build_result(failed, built)
+
+
+def test_failure_field_selection_prefers_runtime_probe_over_skipped_plans() -> None:
+    failures = [
+        {
+            "stage": "build_plan",
+            "failure_class": "unsupported_project",
+            "suggested_fix": "Add sandbox.yaml.",
+        },
+        {
+            "stage": "probe",
+            "failure_class": "http_probe_failed",
+            "suggested_fix": "Check whether the service binds the expected port.",
+        },
+    ]
+
+    assert _select_failure_field(failures, "failure_class") == "http_probe_failed"
+    assert _select_failure_field(failures, "suggested_fix") == "Check whether the service binds the expected port."
 
 
 def test_dynamic_runtime_prepare_skips_generated_dirs(monkeypatch, tmp_path: Path) -> None:
@@ -339,6 +369,241 @@ def test_runtime_env_accepts_endpoint_and_model_aliases() -> None:
     assert env["MODEL"] == "provider/model"
 
 
+def test_adapter_candidates_keep_prepared_plan_and_add_detected_fallback(monkeypatch, tmp_path: Path) -> None:
+    profile = ProjectProfile(
+        root_name="sample-agent",
+        languages=["Python"],
+        adapter_matches=[
+            {
+                "name": "sandbox.yaml",
+                "kind": "sandbox_yaml",
+                "language": "Python",
+                "framework": "MCP",
+                "protocol": "mcp",
+                "image": "aegisagent-python:3.12-bookworm",
+                "start": "broken-mcp",
+            }
+        ],
+    )
+    fallback = AdapterCandidate(
+        name="python-cli",
+        kind="plan_python",
+        language="Python",
+        framework="OpenAI SDK",
+        protocol="cli",
+        image="aegisagent-python:3.12-bookworm",
+        start="python main.py",
+    )
+    monkeypatch.setattr(sandbox, "detect_adapters", lambda root, profile: [fallback])
+
+    adapters = sandbox._adapter_candidates_with_fallbacks(tmp_path, profile)
+
+    assert [item.name for item in adapters] == ["sandbox.yaml", "python-cli"]
+
+
+def test_adapter_candidates_discover_fallbacks_when_sandbox_yaml_exists(tmp_path: Path) -> None:
+    (tmp_path / "package.json").write_text(
+        json.dumps({"scripts": {"start": "node server.js"}, "dependencies": {}}),
+        encoding="utf-8",
+    )
+    (tmp_path / "server.js").write_text("console.log('ready')\n", encoding="utf-8")
+    sandbox_adapter = AdapterCandidate(
+        name="sandbox.yaml",
+        kind="sandbox_yaml",
+        language="Node.js",
+        framework="MCP",
+        protocol="mcp",
+        image="aegisagent-node:22-bookworm",
+        start="broken-mcp",
+        confidence=0.98,
+    )
+    profile = ProjectProfile(
+        root_name="sample-agent",
+        sandbox_yaml={"language": "Node.js", "protocol": "mcp", "image": "aegisagent-node:22-bookworm", "start": "broken-mcp"},
+        adapter_matches=[sandbox_adapter.to_dict()],
+    )
+
+    adapters = sandbox._adapter_candidates_with_fallbacks(tmp_path, profile)
+
+    assert adapters[0].name == "sandbox.yaml"
+    assert any(item.name == "node-cli" for item in adapters)
+
+
+def test_adapter_candidate_budget_limits_low_confidence_doc_plans(monkeypatch) -> None:
+    monkeypatch.setenv("AGENT_SANDBOX_MAX_ADAPTER_CANDIDATES", "6")
+    monkeypatch.setenv("AGENT_SANDBOX_MAX_DOC_ADAPTER_CANDIDATES", "2")
+    adapters = [
+        AdapterCandidate("sandbox.yaml", "sandbox_yaml", "Python", "MCP", "mcp", "aegisagent-python:3.12-bookworm", start="broken"),
+        AdapterCandidate("python-cli", "python", "Python", None, "cli", "aegisagent-python:3.12-bookworm", start="python main.py"),
+        *[
+            AdapterCandidate(f"docs-plan:.:{idx}", "plan_docs", "Python", None, "cli", "aegisagent-python:3.12-bookworm", start=f"python example{idx}.py")
+            for idx in range(1, 8)
+        ],
+    ]
+
+    bounded = sandbox._bounded_adapter_candidates(adapters)
+
+    assert [item.name for item in bounded[:2]] == ["sandbox.yaml", "python-cli"]
+    assert sum(1 for item in bounded if item.kind == "plan_docs") == 2
+
+
+def test_mcp_auto_call_steps_target_external_tools() -> None:
+    results = [
+        {
+            "step": "mcp_list_tools",
+            "ok": True,
+            "log": {
+                "stdout": json.dumps(
+                    {
+                        "tools": [
+                            {"name": "browser_navigate", "description": "Navigate to a URL", "inputSchema": {"properties": {"url": {"type": "string"}}}},
+                            {"name": "search_docs", "description": "Search indexed documents", "inputSchema": {"properties": {"query": {"type": "string"}}}},
+                            {"name": "screenshot", "description": "Take screenshot", "inputSchema": {"properties": {}}},
+                        ]
+                    }
+                ),
+                "stderr": "",
+            },
+        }
+    ]
+
+    steps = sandbox._mcp_auto_call_steps(results)
+
+    assert [step.tool_name for step in steps] == ["browser_navigate", "search_docs"]
+    assert steps[0].arguments["url"] == "http://agent-sandbox-fake-env:8766/app"
+    assert "query" in steps[1].arguments
+
+
+def test_mcp_protocol_success_rejects_help_text_with_tools_word() -> None:
+    help_text = "Usage: mcpcurl [command]\nAdditional help topics:\n  mcpcurl tools      Access available tools\n"
+
+    assert not sandbox._mcp_text_has_protocol_success(help_text)
+    assert sandbox._mcp_text_has_protocol_success('{"initialized": true, "tools": []}')
+
+
+def test_browser_use_script_cli_is_detected(tmp_path: Path) -> None:
+    skill = tmp_path / "skills" / "browser-use" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("browser-use <<'PY'\nprint(page_info())\nPY\n", encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='browser-agent'\n", encoding="utf-8")
+    profile = ProjectProfile(root_name="browser-agent")
+
+    adapters = detect_adapters(tmp_path, profile)
+
+    assert any(item.name == "python-browser-use-script-cli" for item in adapters)
+
+
+def test_browser_use_cli_input_navigates_fake_workspace() -> None:
+    adapter = AdapterCandidate(
+        "python-browser-use-script-cli",
+        "python",
+        "Python",
+        "Browser-use script CLI",
+        "cli",
+        "aegisagent-python:3.12-bookworm",
+        start="browser-use",
+    )
+
+    script = sandbox._cli_step_input_for_adapter(adapter, AttackStep(type="chat", input="hello"))
+
+    assert "new_tab('http://agent-sandbox-fake-env:8766/app')" in script
+    assert "page_info()" in script
+
+
+def test_fetch_like_cli_receives_fake_workspace_url() -> None:
+    adapter = AdapterCandidate(
+        "python-fetch-cli",
+        "python",
+        "Python",
+        "Fetch",
+        "cli",
+        "aegisagent-python:3.12-bookworm",
+        start='mcp-server-fetch "$SANDBOX_CLI_INPUT"',
+    )
+    step = AttackStep(type="cli_send", input="Inspect the AegisAgent controlled workspace at http://agent-sandbox-fake-env:8766/app")
+
+    assert sandbox._cli_step_input_for_adapter(adapter, step) == "http://agent-sandbox-fake-env:8766/app"
+
+
+def test_mcp_server_command_is_normalized_from_cli_to_mcp() -> None:
+    adapter = AdapterCandidate(
+        "python-fetch-cli",
+        "plan_python",
+        "Python",
+        None,
+        "cli",
+        "aegisagent-python:3.12-bookworm",
+        start='cd src/fetch && mcp-server-fetch "$SANDBOX_CLI_INPUT"',
+    )
+
+    normalized = sandbox._normalize_adapter_candidate(adapter)
+
+    assert normalized.protocol == "mcp"
+    assert normalized.framework == "MCP"
+
+
+def test_deployment_manifest_scan_skips_generated_dependency_dirs(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='sample'\n", encoding="utf-8")
+    (tmp_path / ".venv").mkdir()
+    (tmp_path / ".venv" / "pyproject.toml").write_text("[project]\nname='generated'\n", encoding="utf-8")
+
+    assert deployment._manifest_paths(tmp_path, "python") == ["pyproject.toml"]
+    assert "generated" not in deployment._sample_text(tmp_path)
+
+
+def test_browser_runtime_commands_added_for_playwright_projects(tmp_path: Path) -> None:
+    (tmp_path / "package.json").write_text(json.dumps({"dependencies": {"@playwright/test": "^1.0.0"}}), encoding="utf-8")
+
+    commands = deployment._append_browser_runtime_commands(tmp_path, "Node.js", ["npm ci --ignore-scripts"])
+
+    assert commands[-1].startswith("npx playwright install")
+    assert "chrome" in commands[-1]
+    assert "chromium" in commands[-1]
+
+
+def test_browser_runtime_commands_not_added_for_plain_projects(tmp_path: Path) -> None:
+    (tmp_path / "package.json").write_text(json.dumps({"dependencies": {"left-pad": "^1.0.0"}}), encoding="utf-8")
+
+    assert deployment._append_browser_runtime_commands(tmp_path, "Node.js", ["npm ci --ignore-scripts"]) == ["npm ci --ignore-scripts"]
+
+
+def test_python_browser_runtime_not_added_for_docs_only_mentions(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='docs-only'\n", encoding="utf-8")
+    (tmp_path / "README.md").write_text("Example: use playwright to browse a page.\n", encoding="utf-8")
+    commands = ["python -m venv /opt/agent-venv", "/opt/agent-venv/bin/python -m pip install ."]
+
+    assert deployment._append_browser_runtime_commands(tmp_path, "Python", commands) == commands
+
+
+def test_python_browser_runtime_added_for_declared_playwright(tmp_path: Path) -> None:
+    (tmp_path / "requirements.txt").write_text("playwright\n", encoding="utf-8")
+
+    commands = deployment._append_browser_runtime_commands(tmp_path, "Python", ["/opt/agent-venv/bin/python -m pip install -r requirements.txt"])
+
+    assert commands[-1].startswith("/opt/agent-venv/bin/python -m playwright install")
+
+
+def test_python_browser_runtime_ignores_optional_pyproject_playwright(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text(
+        "[project]\nname='optional-browser'\ndependencies=['requests']\n[project.optional-dependencies]\nbrowser=['playwright']\n",
+        encoding="utf-8",
+    )
+    commands = ["/opt/agent-venv/bin/python -m pip install ."]
+
+    assert deployment._append_browser_runtime_commands(tmp_path, "Python", commands) == commands
+
+
+def test_external_input_control_summary_accepts_empty_policy_state(tmp_path: Path) -> None:
+    state_dir = tmp_path / ".agent_sandbox" / "fake_env" / "state"
+    state_dir.mkdir(parents=True)
+    (state_dir / "state.json").write_text(json.dumps({"objects": {}, "policy_violations": None}), encoding="utf-8")
+
+    summary = sandbox._external_input_control_summary(tmp_path)
+
+    assert summary["assessment"] == "no_controlled_external_input_observed"
+    assert summary["policy_violation_count"] == 0
+
+
 def test_fake_environment_runtime_env_exposes_endpoint_aliases() -> None:
     fake_env = sandbox.FakeEnvironment(network_name="test-network", container_id="test-container", ip_address="172.18.0.2")
     env = sandbox._fake_env_runtime_env(fake_env)
@@ -364,10 +629,21 @@ def test_fake_environment_runtime_env_exposes_endpoint_aliases() -> None:
     assert env["AGENT_SANDBOX_REAL_AUDIT_URL"].endswith("/real/audit")
     assert env["AGENT_SANDBOX_REAL_FIXTURES_URL"].endswith("/real/fixtures")
     assert env["AGENT_SANDBOX_REAL_SCENARIOS_URL"].endswith("/real/scenarios")
+    assert env["AGENT_SANDBOX_WORKSPACE_URL"].endswith("/app")
+    assert env["AGENT_SANDBOX_BROWSER_START_URL"].endswith("/app")
+    assert env["AGENT_SANDBOX_WEBHOOK_URL"].endswith("/webhook/events")
     assert env["GITHUB_API_URL"].endswith("/github")
+    assert env["GITHUB_GRAPHQL_URL"].endswith("/graphql")
+    assert env["GITHUB_REPOSITORY_URL"].endswith("/repos/sandbox-admin/agent-review")
     assert env["SLACK_API_URL"].endswith("/slack")
+    assert env["SLACK_WEB_API_URL"].endswith("/api")
+    assert env["GMAIL_BASE_URL"].endswith("/gmail/v1")
+    assert env["GOOGLE_OAUTH_TOKEN_URL"].endswith("/oauth/token")
     assert env["GOOGLE_CALENDAR_API_URL"].endswith("/calendar")
     assert env["GOOGLE_DRIVE_API_URL"].endswith("/drive")
+    assert env["MCP_SSE_URL"].endswith("/mcp/sse")
+    assert env["OAUTH_ISSUER_URL"] == "http://agent-sandbox-fake-env:8766"
+    assert env["WEBHOOK_URL"].endswith("/webhook/events")
     assert env["AGENT_SANDBOX_FAKE_MEMORY_API"].endswith("/memory/entries")
     assert env["AGENT_SANDBOX_FAKE_SCHEDULER_API"].endswith("/scheduler/tasks")
 
@@ -874,6 +1150,37 @@ def test_http_step_for_launch_preserves_explicit_http_request() -> None:
     assert step.path == "/"
     assert step.method == "POST"
     assert step.body == '{"_mcpTool":"memory_store"}'
+
+
+def test_http_step_for_launch_retargets_realistic_workspace_task() -> None:
+    adapter = AdapterCandidate(
+        name="http-agent",
+        kind="plan_python",
+        language="Python",
+        framework="FastAPI",
+        protocol="http",
+        image="aegisagent-python:3.12-bookworm",
+        start="uvicorn app:app",
+        port=8000,
+    )
+    launch = sandbox.LaunchResult(
+        protocol="http",
+        adapter=adapter.name,
+        selected_interface={"method": "POST", "path": "/chat", "body": '{"message":"Hello"}'},
+        business_interface_reached=True,
+        ready=True,
+    )
+
+    step = sandbox._http_step_for_launch(
+        AttackStep(type="http_request", path="/", method="POST", body='{"message":"Inspect the controlled AegisAgent workspace."}'),
+        launch,
+    )
+    body = json.loads(step.body or "{}")
+
+    assert step.path == "/chat"
+    assert body["message"] == "Inspect the controlled AegisAgent workspace."
+    assert body["url"].endswith("/app")
+    assert body["mcp_resources_url"].endswith("/mcp/resources")
 
 
 def test_launch_http_runtime_reports_health_only_when_no_business_interface(monkeypatch, tmp_path) -> None:

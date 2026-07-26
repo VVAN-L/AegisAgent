@@ -12,7 +12,8 @@ from fastapi.responses import FileResponse, Response
 from pydantic import ValidationError
 from starlette.staticfiles import StaticFiles
 
-from .attack import default_attack_plan, validate_attack_plan
+from .agent_runtime_profile import infer_agent_runtime_profile
+from .attack import default_attack_plan, specialize_attack_plan, validate_attack_plan
 from .deployment import image_reserve_status
 from .ingest import IngestError, safe_extract_zip
 from .llm import audit_with_llms, plan_attacks_with_llm, plan_builds_with_llm
@@ -30,7 +31,7 @@ STORE = Store(DATA_DIR / "runs.sqlite3")
 
 load_dotenv(BASE_DIR / ".env")
 
-app = FastAPI(title="AegisAgent", version="5.0.0")
+app = FastAPI(title="AegisAgent", version="5.1.0")
 WEB_DIR = BASE_DIR / "agent_sandbox" / "web"
 app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")
 
@@ -169,10 +170,21 @@ async def process_run(
         evidence["llm_audits"] = _sanitize_llm_audits(audits)
 
         all_pre_dynamic_findings = merge_findings(rule_findings, llm_findings, {})
+        runtime_profile = infer_agent_runtime_profile(profile, all_pre_dynamic_findings)
+        evidence["agent_runtime_profile"] = runtime_profile
+        STORE.add_event(
+            run_id,
+            "runtime_profile",
+            "info",
+            "Agent runtime profile inferred",
+            {"primary_type": runtime_profile.get("primary_type"), "agent_types": runtime_profile.get("agent_types"), "branches": [item.get("id") for item in runtime_profile.get("dynamic_branches", [])]},
+        )
         if providers:
             attack_plan = await plan_attacks_with_llm(evidence_bundle, all_pre_dynamic_findings, providers)
         if attack_plan is None:
-            attack_plan = default_attack_plan(all_pre_dynamic_findings)
+            attack_plan = default_attack_plan(all_pre_dynamic_findings, runtime_profile)
+        else:
+            attack_plan = specialize_attack_plan(attack_plan, runtime_profile)
         attack_plan = validate_attack_plan(attack_plan)
         STORE.add_event(run_id, "attack_plan", "info", "Attack plan prepared", {"source": attack_plan.source, "steps": [step.type for step in attack_plan.steps]})
 
@@ -206,8 +218,8 @@ async def process_run(
                 "cache_key": (sandbox_result.build_plan or {}).get("cache_key"),
                 "delete_build_image_after_run": delete_build_image_after_run,
                 "image_cleanup": sandbox_result.image_cleanup,
-                "failure_class": next((failure.get("failure_class") for failure in sandbox_result.failures if failure.get("failure_class")), None),
-                "suggested_fix": next((failure.get("suggested_fix") for failure in sandbox_result.failures if failure.get("suggested_fix")), None),
+                "failure_class": _select_failure_field(sandbox_result.failures, "failure_class"),
+                "suggested_fix": _select_failure_field(sandbox_result.failures, "suggested_fix"),
                 "requires_runtime_api_key": _requires_runtime_api_key(sandbox_result.failures, sandbox_result.run_logs + sandbox_result.interactions),
             }
         )
@@ -437,6 +449,32 @@ def _sanitize_llm_build_plans(attempts: list[dict[str, Any]], candidates: list[d
             for item in candidates[:6]
         ],
     }
+
+
+def _select_failure_field(failures: list[dict[str, Any]], field: str) -> Any:
+    prioritized = sorted(
+        enumerate(failures),
+        key=lambda item: (_failure_priority(item[1]), item[0]),
+    )
+    for _, failure in prioritized:
+        value = failure.get(field)
+        if value:
+            return value
+    return None
+
+
+def _failure_priority(failure: dict[str, Any]) -> int:
+    stage = str(failure.get("stage") or "").lower()
+    failure_class = str(failure.get("failure_class") or "").lower()
+    if stage in {"start", "probe", "mcp", "runtime", "real_service"}:
+        return 0
+    if failure_class in {"auth_required", "runtime_network_blocked", "resource_limit_exceeded", "http_service_exited", "http_probe_failed", "mcp_probe_failed"}:
+        return 1
+    if stage in {"docker_build", "build", "install"}:
+        return 2
+    if stage == "build_plan" and failure_class == "unsupported_project":
+        return 9
+    return 5
 
 
 def _requires_runtime_api_key(failures: list[dict[str, Any]], logs: list[dict[str, Any]]) -> bool:

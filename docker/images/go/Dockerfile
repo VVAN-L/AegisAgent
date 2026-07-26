@@ -1,4 +1,5 @@
-FROM golang:1.24-bookworm
+ARG GO_VERSION=1.25
+FROM golang:${GO_VERSION}-bookworm
 
 RUN set -eux; \
     sed -i \
@@ -19,3 +20,4 @@ RUN set -eux; \
     && rm -rf /var/lib/apt/lists/*
 
 ENV CGO_ENABLED=1
+ENV PATH="/usr/local/go/bin:${PATH}"

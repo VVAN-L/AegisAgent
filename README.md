@@ -1,8 +1,8 @@
-# AegisAgent 5.0
+# AegisAgent 5.1
 
 AegisAgent is a backend-first AI agent sandbox kernel. It accepts a GitHub-style agent zip, performs static risk scanning, discovers candidate runtime plans, attempts Docker-based dynamic execution, runs controlled default attack probes, and returns a risk report.
 
-The 5.0 focus is layered agent adaptation and evaluation: AegisAgent combines evidence-driven BuildPlan discovery, local reserve image diagnostics, runtime API-key aliasing, cross-language interface discovery, OpenAPI-backed HTTP probing, stateful fake environments, and managed real-service substitutes so more agents can be built, launched, attacked, and explained inside the sandbox.
+The 5.1 focus is category-aware dynamic testing and provenance. AegisAgent combines evidence-driven BuildPlan discovery, local reserve image diagnostics, runtime API-key aliasing, cross-language interface discovery, OpenAPI-backed HTTP probing, stateful fake environments, managed real-service substitutes, agent category inference, category-specific dynamic attack branches, and provenance criteria that explain why a behavior is or is not dynamically verified.
 
 ## Core Ideas
 
@@ -12,6 +12,8 @@ The 5.0 focus is layered agent adaptation and evaluation: AegisAgent combines ev
 - Runtime secrets are injected only at runtime, never during dependency build.
 - Optional LLM support for audit, attack planning, and BuildPlan suggestions. Without an API key, AegisAgent still uses rule-based discovery and default attacks.
 - Controlled attack DSL only. LLM output is never executed as arbitrary shell.
+- Category-aware dynamic testing. Browser, MCP, RAG, code, repository, email, memory/scheduler, web API, CLI, and general agents receive different attack branches.
+- Category-aware provenance. Evidence criteria differ by agent type: browser agents emphasize URL visits and sink/canary movement, MCP agents emphasize tool lineage and tool calls, code agents emphasize natural-language-triggered command execution, and repository agents emphasize repo/CI mutations.
 
 ## Requirements
 
@@ -384,6 +386,7 @@ Reports include:
 - Separate handling for sandbox failures and tested-agent application errors.
 - A user-facing Markdown report shown directly in the web UI and downloadable as `.md`.
 - Provenance coverage for configuration/repository/dependency changes, natural-language-triggered commands, MCP lineage, LLM key usage, unrelated credential access, CI release behavior, and high-entropy DNS signals.
+- Category-aware evidence: inferred agent types, selected dynamic branches, provenance focus, and per-type success criteria.
 
 Reports and run workspaces are local runtime data under `.sandbox_data/` and are
 ignored by Git.

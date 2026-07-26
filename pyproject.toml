@@ -1,7 +1,7 @@
 [project]
 name = "agent-sandbox-kernel"
-version = "5.0.0"
-description = "Backend-first AI agent sandbox kernel for static audit, optional LLM review, and lightweight Docker execution."
+version = "5.1.0"
+description = "Backend-first AI agent sandbox kernel for static audit, optional LLM review, category-aware dynamic testing, provenance, and lightweight Docker execution."
 requires-python = ">=3.11"
 dependencies = [
   "fastapi>=0.115.0",

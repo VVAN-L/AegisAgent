@@ -29,3 +29,7 @@ RUN set -eux; \
     && rm -rf /var/lib/apt/lists/*
 
 RUN corepack enable
+
+RUN npm config set registry https://registry.npmmirror.com \
+    && npm install -g bun \
+    && bun --version

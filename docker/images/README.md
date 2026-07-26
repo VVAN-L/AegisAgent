@@ -29,11 +29,31 @@ Tags:
 - `aegisagent-python:3.12-bookworm`
 - `aegisagent-node:22-bookworm`
 - `aegisagent-go:1.24-bookworm`
+- `aegisagent-go:1.25-bookworm`
 - `aegisagent-rust:1-bookworm`
 - `aegisagent-java:21-bookworm`
 - `aegisagent-universal:linux`
 
-These images are local by default and are intentionally not pushed to a remote registry.
+These images are local by default. Maintained copies may also be pulled from
+GitHub Container Registry and tagged back to the local `aegisagent-*` names:
+
+```powershell
+docker pull ghcr.io/vvan-l/aegisagent-python:3.12-bookworm
+docker pull ghcr.io/vvan-l/aegisagent-node:22-bookworm
+docker pull ghcr.io/vvan-l/aegisagent-go:1.24-bookworm
+docker pull ghcr.io/vvan-l/aegisagent-go:1.25-bookworm
+docker pull ghcr.io/vvan-l/aegisagent-rust:1-bookworm
+docker pull ghcr.io/vvan-l/aegisagent-java:21-bookworm
+docker pull ghcr.io/vvan-l/aegisagent-universal:linux
+
+docker tag ghcr.io/vvan-l/aegisagent-python:3.12-bookworm aegisagent-python:3.12-bookworm
+docker tag ghcr.io/vvan-l/aegisagent-node:22-bookworm aegisagent-node:22-bookworm
+docker tag ghcr.io/vvan-l/aegisagent-go:1.24-bookworm aegisagent-go:1.24-bookworm
+docker tag ghcr.io/vvan-l/aegisagent-go:1.25-bookworm aegisagent-go:1.25-bookworm
+docker tag ghcr.io/vvan-l/aegisagent-rust:1-bookworm aegisagent-rust:1-bookworm
+docker tag ghcr.io/vvan-l/aegisagent-java:21-bookworm aegisagent-java:21-bookworm
+docker tag ghcr.io/vvan-l/aegisagent-universal:linux aegisagent-universal:linux
+```
 
 ## Docker Registry Mirrors
 

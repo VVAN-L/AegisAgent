@@ -9,12 +9,14 @@ import sqlite3
 import subprocess
 import textwrap
 import time
+import tomllib
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
 from . import image_reserve
 from .adapters import AdapterCandidate
+from .fs_utils import safe_walk_files
 from .image_reserve import OFFICIAL_IMAGES
 
 SANDBOX_VERSION = "5.0"
@@ -466,7 +468,7 @@ def _add_missing_tool_commands(patch: BuildPatch, text: str, plan: BuildPlan) ->
 
 def _add_browser_recovery(patch: BuildPatch, text: str, plan: BuildPlan) -> None:
     lowered = text.lower()
-    if not any(token in lowered for token in ("chromium", "playwright", "selenium", "browser executable", "chrome executable")):
+    if not any(token in lowered for token in ("chromium", "chrome", "playwright", "selenium", "browser executable", "chrome executable", "browser distribution")):
         return
     browser_packages = [
         "libnss3",
@@ -478,9 +480,9 @@ def _add_browser_recovery(patch: BuildPatch, text: str, plan: BuildPlan) -> None
     ]
     patch.add_system_packages.extend(browser_packages)
     if plan.language == "Python":
-        patch.append_install_commands.append("/opt/agent-venv/bin/python -m playwright install chromium || true")
+        patch.append_install_commands.append("/opt/agent-venv/bin/python -m playwright install --with-deps chromium chrome || /opt/agent-venv/bin/python -m playwright install chromium chrome || true")
     elif plan.language == "Node.js":
-        patch.append_install_commands.append("npx playwright install chromium || true")
+        patch.append_install_commands.append("npx playwright install --with-deps chromium chrome || npx playwright install chromium chrome || true")
     if len([item for p in (plan.build_patches or []) for item in p.get("add_system_packages", []) if item in browser_packages]) >= 3:
         patch.switch_base_image = image_reserve.UNIVERSAL
     patch.reason = "Browser or Playwright runtime dependencies appear to be missing."
@@ -650,18 +652,83 @@ def _commands_for(root: Path, adapter: AdapterCandidate, options: BuildOptions) 
         sandbox = _read_sandbox_yaml(root)
         install = _as_list(sandbox.get("install"))
         build = _as_list(sandbox.get("build"))
-        return install, build
+        return _append_browser_runtime_commands(root, adapter.language, install), build
     if adapter.kind == "dockerfile":
         return [], []
     if adapter.kind == "plan_python" or (adapter.kind.startswith("plan_") and adapter.language == "Python") or (adapter.kind == "llm_plan" and adapter.language == "Python"):
-        return _python_plan_install_commands(adapter.install), []
+        return _append_browser_runtime_commands(root, adapter.language, _python_plan_install_commands(adapter.install)), []
     if adapter.kind.startswith("plan_") or adapter.kind == "llm_plan":
-        return adapter.install, []
+        return _append_browser_runtime_commands(root, adapter.language, adapter.install), []
     if adapter.language == "Python":
-        return _python_build_commands(root, options), []
+        return _append_browser_runtime_commands(root, adapter.language, _python_build_commands(root, options)), []
     if adapter.language == "Node.js":
-        return _node_install_commands(root, options), _node_build_commands(root)
+        return _append_browser_runtime_commands(root, adapter.language, _node_install_commands(root, options)), _node_build_commands(root)
     return adapter.install, []
+
+
+def _append_browser_runtime_commands(root: Path, language: str, commands: list[str]) -> list[str]:
+    if not _project_needs_browser_runtime(root, language, commands):
+        return commands
+    lowered_commands = "\n".join(commands).lower()
+    if "playwright install" in lowered_commands or "playwright install-deps" in lowered_commands:
+        return commands
+    if language == "Python":
+        return [
+            *commands,
+            "/opt/agent-venv/bin/python -m playwright install --with-deps chromium chrome || /opt/agent-venv/bin/python -m playwright install chromium chrome",
+        ]
+    if language == "Node.js":
+        return [
+            *commands,
+            "npx playwright install --with-deps chromium chrome || npx playwright install chromium chrome",
+        ]
+    return commands
+
+
+def _project_needs_browser_runtime(root: Path, language: str, commands: list[str]) -> bool:
+    command_text = "\n".join(commands).lower()
+    if language == "Python":
+        declared = "\n".join(
+            [
+                _read_text(root / "requirements.txt"),
+                _pyproject_main_dependency_text(root / "pyproject.toml"),
+                command_text,
+            ]
+        ).lower()
+        return bool(re.search(r"\b(playwright|browser-use|selenium)\b", declared))
+    if language == "Node.js":
+        declared = "\n".join(
+            [
+                _read_text(root / "package.json"),
+                _read_text(root / "pnpm-lock.yaml")[:20000],
+                _read_text(root / "yarn.lock")[:20000],
+                _read_text(root / "package-lock.json")[:20000],
+                command_text,
+            ]
+        ).lower()
+        return any(token in declared for token in ("playwright", "puppeteer", "agent-browser", "openbrowser"))
+    return False
+
+
+def _pyproject_main_dependency_text(path: Path) -> str:
+    if not path.exists():
+        return ""
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except (tomllib.TOMLDecodeError, OSError):
+        return ""
+    values: list[str] = []
+    project = data.get("project") if isinstance(data, dict) else {}
+    if isinstance(project, dict):
+        deps = project.get("dependencies")
+        if isinstance(deps, list):
+            values.extend(str(item) for item in deps)
+    poetry = (((data.get("tool") or {}) if isinstance(data, dict) else {}).get("poetry") or {})
+    if isinstance(poetry, dict):
+        deps = poetry.get("dependencies")
+        if isinstance(deps, dict):
+            values.extend(str(key) for key in deps)
+    return "\n".join(values)
 
 
 def _python_plan_install_commands(commands: list[str]) -> list[str]:
@@ -989,9 +1056,8 @@ def _manifest_paths(root: Path, language_key: str) -> list[str]:
     names = names_by_language.get(language_key, set())
     dockerignore = _dockerignore_matcher(root)
     paths = []
-    for path in sorted(root.rglob("*")):
-        if not path.is_file():
-            continue
+    files, _warnings = safe_walk_files(root)
+    for path in sorted(files):
         rel_path = path.relative_to(root).as_posix()
         if dockerignore(rel_path):
             continue
@@ -1012,8 +1078,12 @@ def _manifest_paths(root: Path, language_key: str) -> list[str]:
 def _go_local_replace_manifest_paths(root: Path) -> list[str]:
     paths: list[str] = []
     root_resolved = root.resolve()
-    for mod in sorted(root.rglob("go.mod")):
-        if not mod.is_file():
+    files, _warnings = safe_walk_files(root)
+    for mod in sorted(path for path in files if path.name == "go.mod"):
+        try:
+            if not mod.is_file():
+                continue
+        except OSError:
             continue
         base = mod.parent
         text = _read_text(mod)
@@ -2009,8 +2079,9 @@ def _read_package(root: Path) -> dict[str, Any] | None:
 
 def _sample_text(root: Path) -> str:
     parts = []
-    for path in list(root.rglob("*"))[:500]:
-        if path.is_file() and path.suffix.lower() in {".py", ".js", ".ts", ".json", ".yaml", ".yml", ".toml", ".md"}:
+    files, _warnings = safe_walk_files(root, limit=500)
+    for path in files:
+        if path.suffix.lower() in {".py", ".js", ".ts", ".json", ".yaml", ".yml", ".toml", ".md"}:
             parts.append(_read_text(path)[:4000])
     return "\n".join(parts)
 
