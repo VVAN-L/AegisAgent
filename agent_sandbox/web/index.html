@@ -71,9 +71,17 @@
                 <label><input type="checkbox" id="llm-audit" checked /> 辅助静态扫描</label>
                 <label><input type="checkbox" id="llm-build" checked /> 辅助智能体搭建</label>
                 <label><input type="checkbox" id="llm-attack" checked /> 辅助动态分析</label>
+                <label><input type="checkbox" id="llm-provenance" checked /> 辅助溯源复核</label>
               </fieldset>
 
               <div class="advanced-row">
+                <label>
+                  <span>运行流程</span>
+                  <select id="execution-mode">
+                    <option value="auto">自动完成测试</option>
+                    <option value="handoff_required">静态扫描后等待外部接管</option>
+                  </select>
+                </label>
                 <label>
                   <span>网络策略</span>
                   <select id="runtime-network">
@@ -122,6 +130,15 @@
             </div>
 
             <div id="run-status" class="status-list hidden"></div>
+            <div id="handoff-panel" class="handoff-panel hidden">
+              <h3>外部运行规格接管</h3>
+              <p class="notice">静态扫描已经完成。你可以把下方模板交给外部适配者补全，然后粘贴 JSON 并继续动态测试。</p>
+              <textarea id="handoff-json" spellcheck="false"></textarea>
+              <div class="handoff-actions">
+                <button id="load-handoff-template" class="secondary-button" type="button">读取模板</button>
+                <button id="submit-handoff" class="primary-button" type="button">提交并继续测试</button>
+              </div>
+            </div>
             <div id="report-view" class="report-view hidden"></div>
           </section>
         </div>

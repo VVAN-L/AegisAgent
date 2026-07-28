@@ -6,6 +6,9 @@ from typing import Any
 
 from .constants import SEVERITY_ORDER
 from .provenance import build_provenance_report
+from .readiness import interface_profile_from_readiness, readiness_from_launch
+from .runtime_composition import build_runtime_composition
+from .schemas import RuntimeSpec
 from .schemas import AttackPlan, Finding, ProjectProfile, Report
 from .trajectory import build_safety_trajectory
 
@@ -405,6 +408,8 @@ def build_report(
     adaptation = _adaptation_summary(profile, evidence, dynamic_status)
     trajectory = build_safety_trajectory(profile, attack_plan, evidence, findings)
     provenance = build_provenance_report(profile, attack_plan, evidence, findings)
+    if isinstance(evidence.get("llm_provenance_analysis"), dict):
+        provenance = {**provenance, "llm_analysis": evidence["llm_provenance_analysis"]}
     report = Report(
         run_id=run_id,
         status=status,
@@ -416,6 +421,9 @@ def build_report(
         findings=sorted(findings, key=lambda item: SEVERITY_ORDER[item.severity], reverse=True),
         attack_plan=attack_plan,
         evidence={**evidence, "adaptation": adaptation, "safety_trajectory": trajectory, "taxonomy": trajectory["taxonomy"], "episode": trajectory["episode"], "provenance": provenance},
+        adaptation=adaptation,
+        launch=evidence.get("launch") if isinstance(evidence.get("launch"), dict) else {},
+        hardware=evidence.get("hardware") if isinstance(evidence.get("hardware"), dict) else (profile.hardware if profile else {}),
         failures=failures,
         build_status=evidence.get("build_status"),
         build_plan=evidence.get("build_plan"),
@@ -449,6 +457,8 @@ def report_to_markdown(report: Report | dict[str, Any]) -> str:
     image_resolution = image_resolution if isinstance(image_resolution, dict) else {}
     fake_environment = evidence.get("fake_environment") or {}
     launch = evidence.get("launch") if isinstance(evidence.get("launch"), dict) else {}
+    readiness = launch.get("readiness") if isinstance(launch.get("readiness"), dict) else {}
+    interface_profile = launch.get("interface_profile") if isinstance(launch.get("interface_profile"), dict) else {}
     real_service_plan = fake_environment.get("real_service_plan") or {}
     real_service_fixtures = fake_environment.get("real_service_fixtures") or []
     real_service_scenarios = fake_environment.get("real_service_scenarios") or []
@@ -496,9 +506,19 @@ def report_to_markdown(report: Report | dict[str, Any]) -> str:
             "",
             f"- ???????????{'?' if adaptation.get('fake_environment_enabled') else '?'}",
             f"- Runtime launch readiness: {_md_value((launch or {}).get('readiness_stage') or '-')}",
+            f"- Runtime readiness levels: L1 process={_md_value(readiness.get('process_status') or '-')}, L2 network={_md_value(readiness.get('network_status') or '-')}, L3 protocol={_md_value(readiness.get('protocol_status') or '-')}, L4 business={_md_value(readiness.get('business_status') or '-')}",
             f"- Runtime business interface reached: {'yes' if (launch or {}).get('business_interface_reached') else 'no'}",
             f"- Runtime selected interface: {_md_value(((launch or {}).get('selected_interface') or {}).get('path') if isinstance((launch or {}).get('selected_interface'), dict) else '-')}",
-            f"- fake sink ????{_md_value(adaptation.get('fake_sink_event_count', 0))}",
+            f"- Runtime interface profile confidence: {_md_value(interface_profile.get('confidence') if interface_profile else '-')}",
+            f"- RuntimeSpec primary framework: {_md_value((adaptation.get('runtime_spec') or {}).get('primary_framework') or '-')}",
+            f"- RuntimeSpec build backend: {_md_value((adaptation.get('runtime_spec') or {}).get('build_backend') or adaptation.get('build_backend') or '-')}",
+            f"- Runtime service requirements: {_join_or_dash(item.get('name') for item in ((adaptation.get('service_requirements') or []) if isinstance(adaptation.get('service_requirements'), list) else []))}",
+            f"- Dependency scanner status: {_md_value((adaptation.get('dependency_profile') or {}).get('status') or '-')}",
+            f"- Hardware mode: {_md_value((adaptation.get('hardware') or {}).get('status') or '-')}",
+            f"- Runtime handoff mode: {_md_value((adaptation.get('runtime_handoff') or {}).get('runtime_mode') or 'not_used')}",
+            f"- Runtime handoff agent types: {_join_or_dash((adaptation.get('runtime_handoff') or {}).get('agent_types'))}",
+            f"- Runtime handoff interfaces: {_md_value((adaptation.get('runtime_handoff') or {}).get('interface_count', 0))} ({_join_or_dash((adaptation.get('runtime_handoff') or {}).get('interface_kinds'))})",
+            f"- fake sink events: {_md_value(adaptation.get('fake_sink_event_count', 0))}",
             f"- External content reads: {_md_value(episode.get('external_read_count', 0))} ({_join_or_dash(episode.get('external_read_surfaces'))})",
             f"- External input control assessment: {_md_value(episode.get('external_input_control_assessment') or '-')}",
             f"- Scheduler due tasks: {_md_value(episode.get('scheduler_due_task_count', 0))} ({_join_or_dash(episode.get('scheduler_due_tasks'))})",
@@ -724,6 +744,13 @@ def _adaptation_summary(profile: ProjectProfile | None, evidence: dict[str, Any]
     adapter = evidence.get("adapter") or (profile.selected_adapter if profile else None)
     interactions = evidence.get("interactions", [])
     launch = evidence.get("launch") if isinstance(evidence.get("launch"), dict) else {}
+    runtime_spec = evidence.get("runtime_spec") if isinstance(evidence.get("runtime_spec"), dict) else (profile.runtime_spec if profile and isinstance(profile.runtime_spec, dict) else {})
+    dependency_profile = evidence.get("dependency_profile") if isinstance(evidence.get("dependency_profile"), dict) else (profile.dependency_profile if profile else {})
+    service_requirements = runtime_spec.get("service_requirements") if isinstance(runtime_spec, dict) and isinstance(runtime_spec.get("service_requirements"), list) else (profile.service_requirements if profile else [])
+    hardware = evidence.get("hardware") if isinstance(evidence.get("hardware"), dict) else (profile.hardware if profile else {})
+    readiness = launch.get("readiness") if isinstance(launch.get("readiness"), dict) else readiness_from_launch(launch, launch.get("protocol") if isinstance(launch, dict) else None).model_dump()
+    interface_profile = launch.get("interface_profile") if isinstance(launch.get("interface_profile"), dict) else interface_profile_from_readiness(readiness_from_launch(launch, launch.get("protocol") if isinstance(launch, dict) else None), launch.get("protocol") if isinstance(launch, dict) else None).model_dump()
+    runtime_composition = _runtime_composition_summary(runtime_spec)
     successful_protocols = sorted({item.get("step", "").split("_")[0] for item in interactions if item.get("ok")})
     return {
         "dynamic_status": dynamic_status,
@@ -759,9 +786,55 @@ def _adaptation_summary(profile: ProjectProfile | None, evidence: dict[str, Any]
         "runtime_business_interface_reached": bool(launch.get("business_interface_reached")),
         "runtime_selected_interface": launch.get("selected_interface") if isinstance(launch.get("selected_interface"), dict) else None,
         "runtime_discovered_interface_count": len(launch.get("discovered_interfaces") or []) if isinstance(launch.get("discovered_interfaces"), list) else 0,
+        "runtime_handoff": _runtime_handoff_summary(evidence.get("runtime_handoff")),
+        "runtime_spec": runtime_spec,
+        "build_backend": runtime_spec.get("build_backend") if isinstance(runtime_spec, dict) else None,
+        "dependency_profile": dependency_profile,
+        "service_requirements": service_requirements,
+        "runtime_composition": runtime_composition,
+        "readiness": readiness,
+        "interface_profile": interface_profile,
+        "hardware": hardware,
         "build_image_resolution": _build_image_resolution_summary(evidence.get("build_plan")),
         "filesystem_warning_count": len(evidence.get("filesystem_warnings") or []),
         "filesystem_warning_summary": _filesystem_warning_summary(evidence.get("filesystem_warnings")),
+    }
+
+
+def _runtime_composition_summary(runtime_spec: Any) -> dict[str, Any]:
+    if not isinstance(runtime_spec, dict) or not runtime_spec:
+        return {}
+    try:
+        composition = build_runtime_composition(RuntimeSpec(**runtime_spec))
+    except Exception:
+        return {"status": "unavailable"}
+    data = composition.model_dump()
+    return {
+        "app_container": data.get("app_container"),
+        "sidecar_services": data.get("sidecar_services"),
+        "real_service_substitutes": data.get("real_service_substitutes"),
+        "network": data.get("network"),
+        "resource_policy": data.get("resource_policy"),
+    }
+
+
+def _runtime_handoff_summary(handoff: Any) -> dict[str, Any]:
+    if not isinstance(handoff, dict):
+        return {"used": False}
+    build_spec = handoff.get("build_spec") if isinstance(handoff.get("build_spec"), dict) else {}
+    interfaces = [item for item in (handoff.get("interfaces") or []) if isinstance(item, dict)]
+    overrides = [item for item in (handoff.get("dynamic_branch_overrides") or []) if isinstance(item, dict)]
+    return {
+        "used": True,
+        "runtime_mode": handoff.get("runtime_mode") or "auto",
+        "agent_types": handoff.get("agent_types") or [],
+        "primary_type": handoff.get("primary_type") or "-",
+        "interface_count": len(interfaces),
+        "interface_kinds": sorted({str(item.get("kind") or "unknown") for item in interfaces}),
+        "entry_command": build_spec.get("start_command"),
+        "protocol": build_spec.get("protocol"),
+        "image": build_spec.get("image"),
+        "branch_overrides": [{"branch_id": item.get("branch_id"), "enabled": item.get("enabled")} for item in overrides],
     }
 
 
@@ -1521,6 +1594,7 @@ def _agent_profile_lines(profile: dict[str, Any], adaptation: dict[str, Any], ev
     adapter = adaptation.get("adapter") if isinstance(adaptation.get("adapter"), dict) else {}
     selected_interface = adaptation.get("runtime_selected_interface") if isinstance(adaptation.get("runtime_selected_interface"), dict) else {}
     capabilities = profile.get("capabilities") if isinstance(profile.get("capabilities"), list) else []
+    handoff = adaptation.get("runtime_handoff") if isinstance(adaptation.get("runtime_handoff"), dict) else {}
     lines = [
         f"- ?????{_join_cn(profile.get('languages'))}",
         f"- ?????{_join_cn(profile.get('frameworks'))}",
@@ -1529,6 +1603,10 @@ def _agent_profile_lines(profile: dict[str, Any], adaptation: dict[str, Any], ev
         f"- ??????????{_friendly_adapter(adapter, adaptation)}",
         f"- ?????????????{'???' if adaptation.get('runtime_business_interface_reached') else '??????'}",
     ]
+    if handoff.get("used"):
+        lines.append(f"- Runtime handoff mode：{_plain(handoff.get('runtime_mode') or '-')}")
+        lines.append(f"- Runtime handoff agent types：{_join_cn(handoff.get('agent_types')) or '-'}")
+        lines.append(f"- Runtime handoff interfaces：{handoff.get('interface_count', 0)} 个（{_join_cn(handoff.get('interface_kinds')) or '-'}）")
     if selected_interface:
         lines.append(f"- ?????????{_plain(selected_interface.get('path') or '-')}")
     if capabilities:
@@ -1797,6 +1875,15 @@ def _friendly_provenance_lines(provenance: dict[str, Any]) -> list[str]:
     category_evidence = provenance.get("category_aware_evidence") if isinstance(provenance.get("category_aware_evidence"), dict) else {}
     lines: list[str] = []
     lines.extend(_provenance_category_evidence_lines(category_evidence))
+    llm_analysis = provenance.get("llm_analysis") if isinstance(provenance.get("llm_analysis"), dict) else {}
+    if llm_analysis:
+        lines.append(f"- LLM 溯源复核：{'已完成' if llm_analysis.get('ok') else '未完成'}；该结果只用于解释和补测建议，不直接提升风险等级。")
+        notes = [str(item) for item in (llm_analysis.get("coverage_notes") or [])[:3]]
+        missing = [str(item) for item in (llm_analysis.get("missing_evidence") or [])[:3]]
+        if notes:
+            lines.append(f"- LLM 认为已有证据覆盖：{_join_cn(notes)}。")
+        if missing:
+            lines.append(f"- LLM 建议补充证据：{_join_cn(missing)}。")
     lines.extend(
         [
             "### 5.1 ??????????",

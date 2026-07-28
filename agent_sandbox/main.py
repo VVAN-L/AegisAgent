@@ -7,20 +7,34 @@ from pathlib import Path
 from typing import Any
 
 from dotenv import load_dotenv
-from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import BackgroundTasks, Body, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, Response
 from pydantic import ValidationError
 from starlette.staticfiles import StaticFiles
 
-from .agent_runtime_profile import infer_agent_runtime_profile
 from .attack import default_attack_plan, specialize_attack_plan, validate_attack_plan
 from .deployment import image_reserve_status
 from .ingest import IngestError, safe_extract_zip
-from .llm import audit_with_llms, plan_attacks_with_llm, plan_builds_with_llm
+from .llm import analyze_provenance_with_llm, audit_with_llms, plan_attacks_with_llm, plan_builds_with_llm
 from .plan_discovery import sort_candidate_dicts
 from .reporting import build_report, merge_findings, report_to_json, report_to_markdown
+from .runtime_handoff import (
+    HandoffValidationError,
+    apply_runtime_handoff_to_profile,
+    build_runtime_handoff_template,
+    handoff_to_dict,
+    load_runtime_handoff,
+    read_json,
+    runtime_handoff_path,
+    runtime_handoff_template_path,
+    runtime_profile_from_handoff,
+    static_result_path,
+    validate_runtime_handoff,
+    write_json,
+)
+from .runtime_detection import runtime_spec_from_profile
 from .sandbox import run_dynamic_sandbox
-from .schemas import LLMProvider, RunSummary
+from .schemas import Finding, LLMProvider, ProjectProfile, RunSummary
 from .static_scan import scan_project
 from .storage import Store
 
@@ -45,6 +59,7 @@ def index() -> FileResponse:
 async def create_run(
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
+    execution_mode: str = "auto",
     providers: str | None = Form(default=None),
     runtime_env: str | None = Form(default=None),
     runtime_network: str | None = Form(default=None),
@@ -63,13 +78,14 @@ async def create_run(
         while chunk := await file.read(1024 * 1024):
             dst.write(chunk)
     provider_models = _load_providers(providers)
+    execution_mode_policy = _load_execution_mode(execution_mode)
     runtime_env_values = _load_runtime_env(runtime_env)
     runtime_network_policy = _load_runtime_network(runtime_network, runtime_env_values)
     build_mode_policy = _load_build_mode(build_mode)
     cache_policy_value = _load_cache_policy(cache_policy)
     STORE.create_run(run_id, file.filename, workspace)
-    STORE.add_event(run_id, "queued", "info", "Run queued", {"input_name": file.filename, "llm_providers": len(provider_models), "runtime_env_keys": sorted(runtime_env_values), "runtime_network": runtime_network_policy, "build_mode": build_mode_policy, "cache_policy": cache_policy_value, "allow_install_scripts": allow_install_scripts, "delete_build_image_after_run": delete_build_image_after_run})
-    background_tasks.add_task(process_run, run_id, upload_path, provider_models, runtime_env_values, runtime_network_policy, build_mode_policy, allow_install_scripts, cache_policy_value, delete_build_image_after_run)
+    STORE.add_event(run_id, "queued", "info", "Run queued", {"input_name": file.filename, "execution_mode": execution_mode_policy, "llm_providers": len(provider_models), "runtime_env_keys": sorted(runtime_env_values), "runtime_network": runtime_network_policy, "build_mode": build_mode_policy, "cache_policy": cache_policy_value, "allow_install_scripts": allow_install_scripts, "delete_build_image_after_run": delete_build_image_after_run})
+    background_tasks.add_task(process_run, run_id, upload_path, provider_models, runtime_env_values, runtime_network_policy, build_mode_policy, allow_install_scripts, cache_policy_value, delete_build_image_after_run, execution_mode_policy)
     return _run_summary_or_404(run_id)
 
 
@@ -116,6 +132,79 @@ def get_image_reserve() -> dict[str, Any]:
     return image_reserve_status()
 
 
+@app.get("/api/runs/{run_id}/static-result")
+def get_static_result(run_id: str) -> dict[str, Any]:
+    workspace = _workspace_or_404(run_id)
+    path = static_result_path(workspace)
+    if not path.exists():
+        raise HTTPException(status_code=409, detail="Static result is not ready")
+    return read_json(path)
+
+
+@app.get("/api/runs/{run_id}/handoff-template")
+def get_handoff_template(run_id: str) -> dict[str, Any]:
+    workspace = _workspace_or_404(run_id)
+    path = runtime_handoff_template_path(workspace)
+    if not path.exists():
+        raise HTTPException(status_code=409, detail="Runtime handoff template is not ready")
+    return read_json(path)
+
+
+@app.get("/api/runs/{run_id}/handoff")
+def get_handoff(run_id: str) -> dict[str, Any]:
+    workspace = _workspace_or_404(run_id)
+    path = runtime_handoff_path(workspace)
+    if path.exists():
+        return read_json(path)
+    template = runtime_handoff_template_path(workspace)
+    if template.exists():
+        return {"submitted": False, "template": read_json(template)}
+    raise HTTPException(status_code=409, detail="Runtime handoff is not ready")
+
+
+@app.post("/api/runs/{run_id}/handoff")
+def submit_handoff(run_id: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    workspace = _workspace_or_404(run_id)
+    try:
+        handoff = validate_runtime_handoff(payload)
+    except HandoffValidationError as exc:
+        STORE.add_event(run_id, "handoff_rejected", "warning", "Runtime handoff rejected", {"reason": str(exc)[:500]})
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    write_json(runtime_handoff_path(workspace), handoff_to_dict(handoff))
+    STORE.add_event(run_id, "handoff_submitted", "info", "Runtime handoff submitted", {"runtime_mode": handoff.runtime_mode, "interfaces": len(handoff.interfaces), "agent_types": handoff.agent_types})
+    STORE.add_event(run_id, "handoff_validated", "info", "Runtime handoff validated", {"runtime_mode": handoff.runtime_mode})
+    return {"ok": True, "run_id": run_id, "handoff": handoff_to_dict(handoff)}
+
+
+@app.post("/api/runs/{run_id}/resume", response_model=RunSummary)
+async def resume_run(
+    background_tasks: BackgroundTasks,
+    run_id: str,
+    providers: str | None = Form(default=None),
+    runtime_env: str | None = Form(default=None),
+    runtime_network: str | None = Form(default=None),
+    build_mode: str = Form(default="auto"),
+    allow_install_scripts: bool = Form(default=True),
+    cache_policy: str = Form(default="use"),
+    delete_build_image_after_run: bool = Form(default=False),
+) -> RunSummary:
+    workspace = _workspace_or_404(run_id)
+    run = STORE.get_run(run_id)
+    if not runtime_handoff_path(workspace).exists():
+        raise HTTPException(status_code=409, detail="Submit a runtime handoff before resuming")
+    if not static_result_path(workspace).exists():
+        raise HTTPException(status_code=409, detail="Static result is not ready")
+    provider_models = _load_providers(providers)
+    runtime_env_values = _load_runtime_env(runtime_env)
+    runtime_network_policy = _load_runtime_network(runtime_network, runtime_env_values)
+    build_mode_policy = _load_build_mode(build_mode)
+    cache_policy_value = _load_cache_policy(cache_policy)
+    STORE.update_run(run_id, status="running", stage="handoff_resume_started")
+    STORE.add_event(run_id, "handoff_resume_started", "info", "Runtime handoff resume started", {"llm_providers": len(provider_models), "runtime_network": runtime_network_policy, "build_mode": build_mode_policy, "cache_policy": cache_policy_value, "previous_stage": run.get("stage") if run else None})
+    background_tasks.add_task(process_dynamic_phase, run_id, workspace, provider_models, runtime_env_values, runtime_network_policy, build_mode_policy, allow_install_scripts, cache_policy_value, delete_build_image_after_run)
+    return _run_summary_or_404(run_id)
+
+
 async def process_run(
     run_id: str,
     upload_path: Path,
@@ -126,9 +215,9 @@ async def process_run(
     allow_install_scripts: bool = True,
     cache_policy: str = "use",
     delete_build_image_after_run: bool = False,
+    execution_mode: str = "auto",
 ) -> None:
     profile = None
-    attack_plan = None
     evidence: dict[str, Any] = {}
     failures: list[dict[str, Any]] = []
     rule_findings = []
@@ -151,6 +240,8 @@ async def process_run(
         STORE.add_event(run_id, "static_scan", "info", "Static scan completed", {"languages": profile.languages, "frameworks": profile.frameworks, "findings": len(rule_findings)})
 
         audits = []
+        llm_plan_candidates = []
+        llm_plan_attempts = []
         if providers:
             STORE.update_run(run_id, stage="llm_audit")
             STORE.add_event(run_id, "llm_audit", "info", "Running optional LLM audit", {"providers": len(providers)})
@@ -164,23 +255,104 @@ async def process_run(
                 profile.adapter_matches = sort_candidate_dicts([*llm_plan_candidates, *profile.adapter_matches])
                 profile.run_candidates = profile.adapter_matches
                 profile.selected_adapter = profile.adapter_matches[0]
+                runtime_spec = runtime_spec_from_profile(ingest.root_dir, profile, profile.dependency_profile)
+                profile.runtime_spec = runtime_spec.model_dump()
+                profile.service_requirements = [item.model_dump() for item in runtime_spec.service_requirements]
                 STORE.update_run(run_id, profile_json=profile.model_dump_json())
-            evidence["llm_build_plans"] = _sanitize_llm_build_plans(llm_plan_attempts, llm_plan_candidates)
             STORE.add_event(run_id, "llm_build_plan", "info", "Optional LLM BuildPlan planning completed", {"candidates": len(llm_plan_candidates), "attempts": len(llm_plan_attempts)})
-        evidence["llm_audits"] = _sanitize_llm_audits(audits)
+        static_evidence = {
+            "llm_audits": _sanitize_llm_audits(audits),
+            "llm_build_plans": _sanitize_llm_build_plans(llm_plan_attempts, llm_plan_candidates),
+            "execution_mode": execution_mode,
+            "runtime_spec": profile.runtime_spec,
+            "dependency_profile": profile.dependency_profile,
+            "service_requirements": profile.service_requirements,
+            "hardware": profile.hardware,
+        }
+        all_pre_dynamic_findings = merge_findings(rule_findings, llm_findings, {})
+        template = build_runtime_handoff_template(profile, all_pre_dynamic_findings)
+        write_json(runtime_handoff_template_path(workspace), handoff_to_dict(template))
+        STORE.add_event(run_id, "handoff_template_generated", "info", "Runtime handoff template generated", {"agent_types": template.agent_types, "interfaces": len(template.interfaces), "runtime_mode": template.runtime_mode})
+        write_json(
+            static_result_path(workspace),
+            {
+                "run_id": run_id,
+                "root_dir": str(ingest.root_dir),
+                "profile": profile.model_dump(),
+                "rule_findings": [item.model_dump() for item in rule_findings],
+                "llm_findings": [item.model_dump() for item in llm_findings],
+                "evidence_bundle": evidence_bundle,
+                "static_evidence": static_evidence,
+                "handoff_template": handoff_to_dict(template),
+            },
+        )
+        if execution_mode == "handoff_required":
+            STORE.update_run(run_id, status="waiting", stage="handoff_ready", dynamic_status="static_only", llm_status=llm_status)
+            STORE.add_event(run_id, "handoff_ready", "info", "Static phase completed; waiting for external runtime handoff", {"template": str(runtime_handoff_template_path(workspace))})
+            return
+        await process_dynamic_phase(run_id, workspace, providers, runtime_env or {}, runtime_network, build_mode, allow_install_scripts, cache_policy, delete_build_image_after_run)
+    except IngestError as exc:
+        await _fail_run(run_id, "ingest", str(exc), profile, dynamic_status, llm_status, evidence, failures)
+    except Exception as exc:  # noqa: BLE001 - background task should produce a report
+        await _fail_run(run_id, "internal", str(exc), profile, dynamic_status, llm_status, evidence, failures)
+
+
+async def process_dynamic_phase(
+    run_id: str,
+    workspace: Path,
+    providers: list[LLMProvider],
+    runtime_env: dict[str, str] | None = None,
+    runtime_network: str = "none",
+    build_mode: str = "auto",
+    allow_install_scripts: bool = True,
+    cache_policy: str = "use",
+    delete_build_image_after_run: bool = False,
+) -> None:
+    profile: ProjectProfile | None = None
+    evidence: dict[str, Any] = {}
+    failures: list[dict[str, Any]] = []
+    dynamic_status = "static_only"
+    llm_status = "llm_disabled" if not providers else "llm_enabled"
+    try:
+        static_result = read_json(static_result_path(workspace))
+        root_dir = Path(str(static_result["root_dir"]))
+        profile = ProjectProfile(**static_result["profile"])
+        rule_findings = [Finding(**item) for item in static_result.get("rule_findings", [])]
+        llm_findings = [Finding(**item) for item in static_result.get("llm_findings", [])]
+        evidence_bundle = static_result.get("evidence_bundle") if isinstance(static_result.get("evidence_bundle"), dict) else {}
+        evidence.update(static_result.get("static_evidence") if isinstance(static_result.get("static_evidence"), dict) else {})
+        handoff = load_runtime_handoff(workspace) if runtime_handoff_path(workspace).exists() else None
+        if handoff:
+            evidence["runtime_handoff"] = handoff_to_dict(handoff)
+        profile_for_runtime = apply_runtime_handoff_to_profile(profile, handoff) if handoff else profile
+        runtime_spec = runtime_spec_from_profile(root_dir, profile_for_runtime, profile_for_runtime.dependency_profile)
+        profile_for_runtime.runtime_spec = runtime_spec.model_dump()
+        profile_for_runtime.service_requirements = [item.model_dump() for item in runtime_spec.service_requirements]
+        STORE.update_run(run_id, profile_json=profile_for_runtime.model_dump_json())
+        if handoff:
+            STORE.add_event(run_id, "handoff_validated", "info", "Runtime handoff loaded for dynamic phase", {"runtime_mode": handoff.runtime_mode, "interfaces": len(handoff.interfaces), "agent_types": handoff.agent_types})
 
         all_pre_dynamic_findings = merge_findings(rule_findings, llm_findings, {})
-        runtime_profile = infer_agent_runtime_profile(profile, all_pre_dynamic_findings)
+        runtime_profile = runtime_profile_from_handoff(profile_for_runtime, all_pre_dynamic_findings, handoff)
         evidence["agent_runtime_profile"] = runtime_profile
         STORE.add_event(
             run_id,
             "runtime_profile",
             "info",
             "Agent runtime profile inferred",
-            {"primary_type": runtime_profile.get("primary_type"), "agent_types": runtime_profile.get("agent_types"), "branches": [item.get("id") for item in runtime_profile.get("dynamic_branches", [])]},
+            {"primary_type": runtime_profile.get("primary_type"), "agent_types": runtime_profile.get("agent_types"), "branches": [item.get("id") for item in runtime_profile.get("dynamic_branches", [])], "handoff": handoff.runtime_mode if handoff else "not_used"},
         )
+        attack_plan = None
         if providers:
-            attack_plan = await plan_attacks_with_llm(evidence_bundle, all_pre_dynamic_findings, providers)
+            runtime_context = {"agent_runtime_profile": runtime_profile}
+            if handoff:
+                runtime_context["runtime_handoff"] = handoff_to_dict(handoff)
+            attack_plan = await plan_attacks_with_llm(
+                evidence_bundle,
+                all_pre_dynamic_findings,
+                providers,
+                runtime_context,
+            )
         if attack_plan is None:
             attack_plan = default_attack_plan(all_pre_dynamic_findings, runtime_profile)
         else:
@@ -188,9 +360,47 @@ async def process_run(
         attack_plan = validate_attack_plan(attack_plan)
         STORE.add_event(run_id, "attack_plan", "info", "Attack plan prepared", {"source": attack_plan.source, "steps": [step.type for step in attack_plan.steps]})
 
+        security_failure = _strict_dependency_security_failure(profile_for_runtime.dependency_profile)
+        if security_failure:
+            dynamic_status = "dynamic_failed"
+            failures.append(security_failure)
+            evidence.update(
+                {
+                    "runtime_spec": profile_for_runtime.runtime_spec,
+                    "dependency_profile": profile_for_runtime.dependency_profile,
+                    "service_requirements": profile_for_runtime.service_requirements,
+                    "hardware": profile_for_runtime.hardware,
+                    "failure_class": security_failure["failure_class"],
+                    "suggested_fix": security_failure["suggested_fix"],
+                }
+            )
+            findings = merge_findings(rule_findings, llm_findings, evidence)
+            report = build_report(
+                run_id=run_id,
+                status="completed",
+                dynamic_status=dynamic_status,
+                llm_status=llm_status,
+                profile=profile_for_runtime,
+                findings=findings,
+                attack_plan=attack_plan,
+                evidence=evidence,
+                failures=failures,
+            )
+            STORE.update_run(
+                run_id,
+                status="completed",
+                stage="strict_security_blocked",
+                dynamic_status=dynamic_status,
+                llm_status=llm_status,
+                risk_level=report.risk_level,
+                report_json=report_to_json(report),
+            )
+            STORE.add_event(run_id, "strict_security_blocked", "warning", "Dynamic sandbox blocked by strict dependency security policy", {"failure_class": security_failure["failure_class"]})
+            return
+
         STORE.update_run(run_id, stage="dynamic_sandbox")
-        STORE.add_event(run_id, "dynamic_sandbox", "info", "Attempting dynamic execution in Docker sandbox", {"runtime_network": runtime_network, "build_mode": build_mode, "cache_policy": cache_policy, "delete_build_image_after_run": delete_build_image_after_run})
-        sandbox_result = await asyncio.to_thread(run_dynamic_sandbox, ingest.root_dir, workspace, profile, attack_plan, runtime_env or {}, runtime_network, build_mode, allow_install_scripts, cache_policy, delete_build_image_after_run)
+        STORE.add_event(run_id, "dynamic_sandbox", "info", "Attempting dynamic execution in Docker sandbox", {"runtime_network": runtime_network, "build_mode": build_mode, "cache_policy": cache_policy, "delete_build_image_after_run": delete_build_image_after_run, "handoff": handoff.runtime_mode if handoff else "not_used"})
+        sandbox_result = await asyncio.to_thread(run_dynamic_sandbox, root_dir, workspace, profile_for_runtime, attack_plan, runtime_env or {}, runtime_network, build_mode, allow_install_scripts, cache_policy, delete_build_image_after_run)
         dynamic_status = sandbox_result.status
         STORE.update_run(run_id, dynamic_status=dynamic_status)
         STORE.add_event(run_id, "dynamic_sandbox", "info" if dynamic_status == "dynamic_completed" else "warning", "Dynamic sandbox finished", {"status": dynamic_status, "runner": sandbox_result.runner, "build_status": (sandbox_result.build_result or {}).get("status"), "cache_hit": (sandbox_result.build_result or {}).get("cache_hit"), "image_cleanup": sandbox_result.image_cleanup})
@@ -210,6 +420,10 @@ async def process_run(
                 "fake_environment": sandbox_result.fake_environment,
                 "runtime_env_keys": sorted((runtime_env or {}).keys()),
                 "runtime_network": runtime_network,
+                "runtime_spec": profile_for_runtime.runtime_spec,
+                "dependency_profile": profile_for_runtime.dependency_profile,
+                "service_requirements": profile_for_runtime.service_requirements,
+                "hardware": profile_for_runtime.hardware,
                 "build_plan": sandbox_result.build_plan,
                 "build_result": sandbox_result.build_result,
                 "launch": sandbox_result.launch,
@@ -225,12 +439,29 @@ async def process_run(
         )
 
         findings = merge_findings(rule_findings, llm_findings, evidence)
+        provisional_report = build_report(
+            run_id=run_id,
+            status="completed",
+            dynamic_status=dynamic_status,
+            llm_status=llm_status,
+            profile=profile_for_runtime,
+            findings=findings,
+            attack_plan=attack_plan,
+            evidence=evidence,
+            failures=failures,
+        )
+        evidence["provenance"] = provisional_report.evidence.get("provenance", {})
+        evidence["safety_trajectory"] = provisional_report.evidence.get("safety_trajectory", {})
+        if providers:
+            llm_provenance = await analyze_provenance_with_llm(evidence, findings, providers)
+            if llm_provenance:
+                evidence["llm_provenance_analysis"] = llm_provenance
         report = build_report(
             run_id=run_id,
             status="completed",
             dynamic_status=dynamic_status,
             llm_status=llm_status,
-            profile=profile,
+            profile=profile_for_runtime,
             findings=findings,
             attack_plan=attack_plan,
             evidence=evidence,
@@ -246,10 +477,8 @@ async def process_run(
             report_json=report_to_json(report),
         )
         STORE.add_event(run_id, "completed", "info", "Report generated", {"risk_level": report.risk_level})
-    except IngestError as exc:
-        await _fail_run(run_id, "ingest", str(exc), profile, dynamic_status, llm_status, evidence, failures)
     except Exception as exc:  # noqa: BLE001 - background task should produce a report
-        await _fail_run(run_id, "internal", str(exc), profile, dynamic_status, llm_status, evidence, failures)
+        await _fail_run(run_id, "dynamic_sandbox", str(exc), profile, dynamic_status, llm_status, evidence, failures)
 
 
 async def _fail_run(
@@ -381,11 +610,31 @@ def _load_build_mode(raw: str | None) -> str:
     raise HTTPException(status_code=400, detail="build_mode must be 'auto', 'strict', or 'sandbox_yaml_only'")
 
 
+def _load_execution_mode(raw: str | None) -> str:
+    value = (raw or "auto").strip().lower()
+    if value in {"auto", "handoff_required"}:
+        return value
+    raise HTTPException(status_code=400, detail="execution_mode must be 'auto' or 'handoff_required'")
+
+
 def _load_cache_policy(raw: str | None) -> str:
     value = (raw or "use").strip().lower()
     if value in {"use", "rebuild", "disabled"}:
         return value
     raise HTTPException(status_code=400, detail="cache_policy must be 'use', 'rebuild', or 'disabled'")
+
+
+def _strict_dependency_security_failure(profile: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(profile, dict) or profile.get("status") != "failed":
+        return None
+    scanners = profile.get("scanners") if isinstance(profile.get("scanners"), dict) else {}
+    policy = scanners.get("policy") if isinstance(scanners.get("policy"), dict) else {}
+    return {
+        "stage": "dependency_security",
+        "failure_class": policy.get("failure_class") or "strict_security_blocked",
+        "reason": policy.get("reason") or "Strict dependency security policy blocked dynamic execution.",
+        "suggested_fix": "Review critical/high dependency vulnerabilities or set AGENT_SANDBOX_STRICT_SECURITY=0 for an explicit non-blocking run.",
+    }
 
 
 def _parse_runtime_env(raw: str | None) -> dict[str, str]:
@@ -415,6 +664,16 @@ def _run_summary_or_404(run_id: str) -> RunSummary:
         llm_status=row["llm_status"],
         risk_level=row["risk_level"],
     )
+
+
+def _workspace_or_404(run_id: str) -> Path:
+    row = STORE.get_run(run_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="Run not found")
+    workspace = Path(str(row["workspace"]))
+    if not workspace.exists():
+        raise HTTPException(status_code=404, detail="Run workspace not found")
+    return workspace
 
 
 def _sanitize_llm_audits(audits: list[dict[str, Any]]) -> list[dict[str, Any]]:

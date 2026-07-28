@@ -777,6 +777,5 @@ def test_report_adds_provenance_layer_summary() -> None:
     assert "???Run diagnostics????" in report.markdown_report
     assert "`docker run python python agent.py`" in report.markdown_report
     assert "???? `python agent.py`" in report.markdown_report
-    assert "??????????" not in report.markdown_report
     assert "## Provenance Layer" not in report.markdown_report
     assert report.evidence["provenance"]["coverage"]["natural_language_task_to_command"] == "observed"

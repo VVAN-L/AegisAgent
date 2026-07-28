@@ -208,7 +208,8 @@ legend {
 input[type="text"],
 input[type="password"],
 input[type="url"],
-select {
+select,
+textarea {
   width: 100%;
   min-height: 42px;
   padding: 0 12px;
@@ -216,6 +217,27 @@ select {
   border-radius: 8px;
   color: var(--ink);
   background: #fff;
+}
+
+textarea {
+  min-height: 260px;
+  padding: 12px;
+  resize: vertical;
+  font-family: Consolas, "SFMono-Regular", monospace;
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.handoff-panel {
+  display: grid;
+  gap: 12px;
+  margin: 16px 0;
+}
+
+.handoff-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
 }
 
 input:focus,

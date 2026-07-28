@@ -5,6 +5,7 @@ import json
 import os
 import re
 import signal
+import shutil
 import sqlite3
 import subprocess
 import textwrap
@@ -16,6 +17,7 @@ from typing import Any
 
 from . import image_reserve
 from .adapters import AdapterCandidate
+from .external_tools import resolve_executable, tool_available
 from .fs_utils import safe_walk_files
 from .image_reserve import OFFICIAL_IMAGES
 
@@ -100,6 +102,7 @@ class BuildPlan:
     allow_install_scripts: bool = True
     network_policy: str = "build:bridge,runtime:none"
     source: str = "detector"
+    build_backend: str = "internal"
     confidence: float = 0.0
     reason: str = ""
     image_resolution: dict[str, Any] = field(default_factory=dict)
@@ -123,6 +126,7 @@ class BuildResult:
     attempts: list[dict[str, Any]] = field(default_factory=list)
     applied_patches: list[dict[str, Any]] = field(default_factory=list)
     final_plan: dict[str, Any] | None = None
+    security_scan: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -140,6 +144,55 @@ def normalize_build_options(build_mode: str = "auto", allow_install_scripts: boo
         cache_policy=cache_policy if cache_policy in {"use", "rebuild", "disabled"} else "use",
         max_build_attempts=max_build_attempts,
     )
+
+
+def _preferred_build_backend(root: Path, adapter: AdapterCandidate, source: str) -> str:
+    if source == "dockerfile" or adapter.kind == "dockerfile":
+        return "dockerfile"
+    if adapter.kind == "external_handoff" and adapter.runtime_mode == "external_launch":
+        return "external_launch"
+    if source == "sandbox_yaml":
+        return "internal"
+    if not _external_build_strategies_enabled():
+        return "internal"
+    preferred = os.getenv("AGENT_SANDBOX_BUILD_BACKEND", "").strip().lower()
+    if preferred in {"internal", "nixpacks", "paketo"}:
+        return preferred
+    package_managers = _detected_package_managers(root)
+    if len(package_managers) > 1 and tool_available("nixpacks"):
+        return "nixpacks"
+    if adapter.language in {"Python", "Node.js", "Go"} and tool_available("nixpacks"):
+        return "nixpacks"
+    if adapter.language in {"Python", "Node.js", "Java"} and tool_available("pack"):
+        return "paketo"
+    return "internal"
+
+
+def _external_build_strategies_enabled() -> bool:
+    value = os.getenv("AGENT_SANDBOX_ENABLE_BUILD_BACKENDS")
+    if value is None or value.strip() == "":
+        return True
+    return value.strip().lower() not in {"0", "false", "no", "off", "disabled"}
+
+
+def _detected_package_managers(root: Path) -> set[str]:
+    markers = {
+        "uv.lock": "uv",
+        "poetry.lock": "poetry",
+        "requirements.txt": "pip",
+        "pyproject.toml": "pip",
+        "package-lock.json": "npm",
+        "pnpm-lock.yaml": "pnpm",
+        "yarn.lock": "yarn",
+        "bun.lock": "bun",
+        "bun.lockb": "bun",
+        "go.mod": "go",
+        "Cargo.toml": "cargo",
+        "pom.xml": "maven",
+        "build.gradle": "gradle",
+        "build.gradle.kts": "gradle",
+    }
+    return {manager for marker, manager in markers.items() if (root / marker).exists()}
 
 
 def create_build_plan(root: Path, adapter: AdapterCandidate, options: BuildOptions | None = None) -> BuildPlan:
@@ -162,6 +215,7 @@ def create_build_plan(root: Path, adapter: AdapterCandidate, options: BuildOptio
     image_reason = str(image_resolution["reason"])
     install = _normalize_commands_for_image(install, base_image)
     build = _normalize_commands_for_image(build, base_image)
+    build_backend = _preferred_build_backend(root, adapter, source)
     plan = BuildPlan(
         plan_id="",
         language=adapter.language,
@@ -175,12 +229,16 @@ def create_build_plan(root: Path, adapter: AdapterCandidate, options: BuildOptio
         healthcheck={},
         allow_install_scripts=options.allow_install_scripts,
         source=source,
+        build_backend=build_backend,
         confidence=adapter.confidence,
         reason=f"{adapter.reason} {image_reason}".strip(),
         image_resolution=image_resolution,
     )
     if adapter.kind == "dockerfile":
         plan.base_image = "local-dockerfile"
+        plan.build_backend = "dockerfile"
+    if adapter.kind == "external_handoff" and adapter.runtime_mode == "external_launch":
+        plan.build_backend = "external_launch"
     plan.cache_key = _cache_key(root, plan)
     plan.plan_id = plan.cache_key[:16]
     plan.cache_image = f"{CACHE_PREFIX}:{plan.cache_key[:24]}"
@@ -189,6 +247,22 @@ def create_build_plan(root: Path, adapter: AdapterCandidate, options: BuildOptio
 
 def build_environment(root: Path, plan: BuildPlan, options: BuildOptions | None = None) -> BuildResult:
     options = options or BuildOptions()
+    if _external_build_strategies_enabled() and plan.build_backend in {"nixpacks", "paketo"}:
+        external = _build_with_external_backend(root, plan, options)
+        if external.status in {"built", "cached"} and external.image:
+            if external.final_plan is None:
+                external.final_plan = plan.to_dict()
+            return external
+        external.attempts = [{"backend": plan.build_backend, "status": external.status, "failure_class": external.failure_class}, *external.attempts]
+        if external.final_plan is None:
+            external.final_plan = plan.to_dict()
+        if not external.suggested_fix:
+            external.suggested_fix = "Fix the selected external build backend or choose a different RuntimeSpec build_backend."
+        return external
+    return _build_environment_internal(root, plan, options)
+
+
+def _build_environment_internal(root: Path, plan: BuildPlan, options: BuildOptions) -> BuildResult:
     if options.build_mode == "auto" and plan.source != "dockerfile":
         result = _build_environment_progressive(root, plan, options)
     else:
@@ -196,6 +270,77 @@ def build_environment(root: Path, plan: BuildPlan, options: BuildOptions | None 
     if result.final_plan is None:
         result.final_plan = plan.to_dict()
     return result
+
+
+def _build_with_external_backend(root: Path, plan: BuildPlan, options: BuildOptions) -> BuildResult:
+    started = time.time()
+    if options.cache_policy == "use" and _image_exists(plan.cache_image):
+        return BuildResult(status="cached", cache_hit=True, image=plan.cache_image, duration_seconds=time.time() - started)
+    if plan.build_backend == "nixpacks":
+        return _build_with_nixpacks(root, plan, options, started)
+    if plan.build_backend == "paketo":
+        return _build_with_paketo(root, plan, options, started)
+    return BuildResult(status="skipped", failure_stage="build_backend", failure_class="unsupported_build_backend", human_reason=f"Unsupported external build backend: {plan.build_backend}")
+
+
+def _build_with_nixpacks(root: Path, plan: BuildPlan, options: BuildOptions, started: float) -> BuildResult:
+    executable = resolve_executable("nixpacks")
+    if not executable:
+        return BuildResult(status="skipped", failure_stage="build_backend", failure_class="missing_external_cli", human_reason="nixpacks CLI is not installed.")
+    command = [executable, "build", ".", "--name", plan.cache_image, "--no-error-without-start"]
+    if options.cache_policy == "rebuild":
+        command.append("--no-cache")
+    build_command = _nixpacks_build_command(plan)
+    if build_command:
+        command.extend(["--build-cmd", build_command])
+    if plan.start_command:
+        command.extend(["--start-cmd", plan.start_command])
+    proc, timed_out, elapsed = _run_external_build(command, root)
+    log = {"step": "nixpacks_build", "backend": "nixpacks", "command": command, "returncode": proc.returncode, "stdout": _tail(proc.stdout), "stderr": _tail(proc.stderr)}
+    if timed_out:
+        return BuildResult(status="failed", logs=[log], duration_seconds=elapsed, failure_stage="nixpacks_build", failure_class="external_build_timeout", human_reason=f"Nixpacks build timed out after {elapsed:.0f}s.", final_plan=plan.to_dict())
+    if proc.returncode != 0 or not _image_exists(plan.cache_image):
+        return BuildResult(status="failed", logs=[log], duration_seconds=time.time() - started, failure_stage="nixpacks_build", failure_class="external_build_failed", human_reason="Nixpacks build failed.", final_plan=plan.to_dict())
+    _remember_image_exists(plan.cache_image, True)
+    _prune_cache(keep_image=plan.cache_image)
+    return BuildResult(status="built", image=plan.cache_image, logs=[log], duration_seconds=time.time() - started, final_plan=plan.to_dict())
+
+
+def _nixpacks_build_command(plan: BuildPlan) -> str:
+    if plan.build_commands:
+        return " && ".join(command for command in plan.build_commands if command.strip())
+    if plan.start_command:
+        return "true"
+    return ""
+
+
+def _build_with_paketo(root: Path, plan: BuildPlan, options: BuildOptions, started: float) -> BuildResult:
+    executable = resolve_executable("pack")
+    if not executable:
+        return BuildResult(status="skipped", failure_stage="build_backend", failure_class="missing_external_cli", human_reason="pack CLI is not installed.")
+    builder = os.getenv("AGENT_SANDBOX_PAKETO_BUILDER", "paketobuildpacks/builder-jammy-base")
+    command = [executable, "build", plan.cache_image, "--path", str(root), "--builder", builder, "--pull-policy", "if-not-present"]
+    if options.cache_policy == "rebuild":
+        command.append("--clear-cache")
+    proc, timed_out, elapsed = _run_external_build(command, root)
+    log = {"step": "paketo_build", "backend": "paketo", "command": command, "returncode": proc.returncode, "stdout": _tail(proc.stdout), "stderr": _tail(proc.stderr)}
+    if timed_out:
+        return BuildResult(status="failed", logs=[log], duration_seconds=elapsed, failure_stage="paketo_build", failure_class="external_build_timeout", human_reason=f"Paketo build timed out after {elapsed:.0f}s.", final_plan=plan.to_dict())
+    if proc.returncode != 0 or not _image_exists(plan.cache_image):
+        return BuildResult(status="failed", logs=[log], duration_seconds=time.time() - started, failure_stage="paketo_build", failure_class="external_build_failed", human_reason="Paketo build failed.", final_plan=plan.to_dict())
+    _remember_image_exists(plan.cache_image, True)
+    _prune_cache(keep_image=plan.cache_image)
+    return BuildResult(status="built", image=plan.cache_image, logs=[log], duration_seconds=time.time() - started, final_plan=plan.to_dict())
+
+
+def _run_external_build(command: list[str], root: Path) -> tuple[subprocess.CompletedProcess[str], bool, float]:
+    started = time.time()
+    try:
+        proc = subprocess.run(command, cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=_build_timeout_seconds())
+        return proc, False, time.time() - started
+    except subprocess.TimeoutExpired as exc:
+        proc = subprocess.CompletedProcess(command, -1, exc.stdout or "", exc.stderr or "")
+        return proc, True, time.time() - started
 
 
 def _build_environment_progressive(root: Path, plan: BuildPlan, options: BuildOptions) -> BuildResult:
@@ -286,7 +431,7 @@ def build_patch_from_failure(root: Path, plan: BuildPlan, result: BuildResult, a
     text = _build_failure_text(result)
     lowered = text.lower()
     patch = BuildPatch(reason=result.human_reason or result.failure_class or "Build failed.", source="rules")
-    if result.failure_class == "network_timeout" or result.failure_class == "auth_required":
+    if not _build_failure_allows_dependency_patch(result):
         return None
     if result.failure_class == "lockfile_conflict" or _looks_like_lockfile_conflict(lowered):
         patch.relax_lockfile = True
@@ -299,6 +444,20 @@ def build_patch_from_failure(root: Path, plan: BuildPlan, result: BuildResult, a
     _add_language_specific_recovery(patch, text, plan)
     patch = _remove_already_applied_patch_items(patch, applied)
     return None if patch.is_empty() else patch
+
+
+def _build_failure_allows_dependency_patch(result: BuildResult) -> bool:
+    failure_class = result.failure_class or ""
+    if failure_class in {"network_timeout", "auth_required", "permission_denied", "hardware_missing", "unsafe_build_config", "code_error"}:
+        return False
+    text = _build_failure_text(result)
+    if any(token in failure_class for token in ("missing", "package", "dependency", "module", "tool", "system")):
+        return True
+    if re.search(r"ModuleNotFoundError|Cannot find module|fatal error:.*\.h|command not found|not found", text, re.I):
+        return True
+    if failure_class in {"build_script_failed", "lockfile_conflict", "unknown_build_failure"}:
+        return True
+    return False
 
 
 def apply_build_patches(root: Path, base_plan: BuildPlan, patches: list[BuildPatch]) -> BuildPlan:
@@ -655,6 +814,8 @@ def _commands_for(root: Path, adapter: AdapterCandidate, options: BuildOptions) 
         return _append_browser_runtime_commands(root, adapter.language, install), build
     if adapter.kind == "dockerfile":
         return [], []
+    if adapter.kind == "external_handoff":
+        return _append_browser_runtime_commands(root, adapter.language, adapter.install), adapter.build
     if adapter.kind == "plan_python" or (adapter.kind.startswith("plan_") and adapter.language == "Python") or (adapter.kind == "llm_plan" and adapter.language == "Python"):
         return _append_browser_runtime_commands(root, adapter.language, _python_plan_install_commands(adapter.install)), []
     if adapter.kind.startswith("plan_") or adapter.kind == "llm_plan":

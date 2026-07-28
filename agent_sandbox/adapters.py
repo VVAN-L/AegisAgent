@@ -19,11 +19,15 @@ class AdapterCandidate:
     protocol: str
     image: str
     install: list[str] = field(default_factory=list)
+    build: list[str] = field(default_factory=list)
     start: str | None = None
     port: int | None = None
     fake_llm: bool = False
     confidence: float = 0.5
     reason: str = ""
+    interfaces: list[dict[str, Any]] = field(default_factory=list)
+    runtime_mode: str = "auto"
+    environment_keys: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -232,7 +236,9 @@ def detect_adapters(root: Path, profile: Any) -> list[AdapterCandidate]:
 
 
 def candidate_from_dict(data: dict[str, Any]) -> AdapterCandidate:
-    return AdapterCandidate(**{key: data.get(key) for key in AdapterCandidate.__dataclass_fields__})
+    required = {"name", "kind", "language", "framework", "protocol", "image"}
+    values = {key: data[key] for key in AdapterCandidate.__dataclass_fields__ if key in data and (data[key] is not None or key in required)}
+    return AdapterCandidate(**values)
 
 
 def _dedupe_sorted(candidates: list[AdapterCandidate]) -> list[AdapterCandidate]:

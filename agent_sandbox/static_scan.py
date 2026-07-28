@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from pathlib import Path
 from typing import Any
@@ -9,8 +10,12 @@ import yaml
 
 from .adapters import detect_adapters
 from .constants import MAX_TEXT_BYTES
+from .dependency_scanner import scan_dependencies
 from .fs_utils import safe_walk_files
-from .schemas import Finding, ProjectProfile
+from .hardware import detect_hardware_requirements
+from .runtime_composition import service_requirements_from_compose
+from .runtime_detection import runtime_spec_from_profile
+from .schemas import DependencyProfile, Finding, ProjectProfile
 
 TEXT_SUFFIXES = {
     ".py",
@@ -155,10 +160,40 @@ def scan_project(root: Path) -> tuple[ProjectProfile, list[Finding], dict[str, A
     profile.adapter_matches = [adapter.to_dict() for adapter in adapters]
     profile.selected_adapter = profile.adapter_matches[0] if profile.adapter_matches else None
     profile.run_candidates = profile.adapter_matches or _build_run_candidates(profile)
+    dependency_profile = _dependency_profile(root)
+    profile.dependency_profile = dependency_profile.model_dump()
+    compose_requirements = service_requirements_from_compose(root)
+    runtime_spec = runtime_spec_from_profile(root, profile, dependency_profile.model_dump())
+    if compose_requirements:
+        existing = {item.name for item in runtime_spec.service_requirements}
+        runtime_spec.service_requirements.extend(item for item in compose_requirements if item.name not in existing)
+    profile.runtime_spec = runtime_spec.model_dump()
+    profile.service_requirements = [item.model_dump() for item in runtime_spec.service_requirements]
+    profile.hardware = detect_hardware_requirements(root)
     profile.confidence = _confidence(profile)
     findings = _scan_findings(root, files)
     evidence_bundle = _make_evidence_bundle(root, files, profile, findings, filesystem_warnings)
     return profile, findings, evidence_bundle
+
+
+def _dependency_profile(root: Path) -> DependencyProfile:
+    if not _env_enabled("AGENT_SANDBOX_ENABLE_DEP_SCANNER", default=True):
+        return DependencyProfile(
+            status="scanner_unavailable",
+            scanners={
+                "syft": {"status": "scanner_unavailable", "reason": "disabled"},
+                "trivy": {"status": "scanner_unavailable", "reason": "disabled"},
+                "pip-audit": {"status": "scanner_unavailable", "reason": "disabled"},
+            },
+        )
+    return scan_dependencies(root, strict_security=_env_enabled("AGENT_SANDBOX_STRICT_SECURITY", default=True))
+
+
+def _env_enabled(name: str, default: bool = False) -> bool:
+    value = os.getenv(name)
+    if value is None or value.strip() == "":
+        return default
+    return value.strip().lower() not in {"0", "false", "no", "off", "disabled"}
 
 
 def _find_manifests(rel_files: list[str]) -> set[str]:

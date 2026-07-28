@@ -3,12 +3,14 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from agent_sandbox import deployment, sandbox
+from agent_sandbox import build_backends, deployment, sandbox
+from agent_sandbox import launch_runtime
+from agent_sandbox.launch_providers import LaunchResult, RunningProcess
 from agent_sandbox.main import _select_failure_field
 from agent_sandbox.adapters import AdapterCandidate, detect_adapters
-from agent_sandbox.deployment import BuildOptions, BuildPlan, BuildResult
+from agent_sandbox.deployment import BuildOptions, BuildResult
 from agent_sandbox.real_services import RealServicePreset, selected_real_service_presets, write_real_service_plan
-from agent_sandbox.schemas import AttackPlan, AttackStep, ProjectProfile
+from agent_sandbox.schemas import AttackPlan, AttackStep, ProjectProfile, RuntimeSpec
 
 
 def test_java_runtime_uses_heavier_memory_limit() -> None:
@@ -22,7 +24,7 @@ def test_java_runtime_uses_heavier_memory_limit() -> None:
         start="mvn exec:java",
     )
 
-    assert sandbox._runtime_memory(adapter) == "2g"
+    assert launch_runtime.runtime_memory(adapter) == "2g"
 
 
 def test_python_runtime_keeps_default_memory_limit() -> None:
@@ -36,7 +38,7 @@ def test_python_runtime_keeps_default_memory_limit() -> None:
         start="python main.py",
     )
 
-    assert sandbox._runtime_memory(adapter) == "768m"
+    assert launch_runtime.runtime_memory(adapter) == "768m"
 
 
 def test_build_result_replacement_keeps_informative_failures() -> None:
@@ -90,16 +92,16 @@ def test_dynamic_runtime_prepare_skips_generated_dirs(monkeypatch, tmp_path: Pat
         ],
     )
 
-    def fake_try_adapter(root: Path, *_args, **_kwargs):
+    def fake_try_runtime_spec(root: Path, _runtime_spec, adapter, *_args, **_kwargs):
         assert (root / "src" / "agent.py").exists()
         assert not (root / "build").exists()
-        result = sandbox.SandboxResult(status="dynamic_completed", runner="fake-cli")
-        result.adapter = profile.adapter_matches[0]
+        result = sandbox.SandboxResult(status="dynamic_completed", runner=adapter.name)
+        result.adapter = adapter.to_dict()
         result.build_result = {"status": "built", "image": "agent-sandbox-build:test"}
         return result
 
     monkeypatch.setattr(sandbox, "docker_available", lambda: (True, None))
-    monkeypatch.setattr(sandbox, "_try_adapter", fake_try_adapter)
+    monkeypatch.setattr(sandbox, "_try_runtime_spec", fake_try_runtime_spec)
     monkeypatch.setattr(sandbox, "_prepare_fake_runtime_repo", lambda _root: None)
 
     result = sandbox.run_dynamic_sandbox(source, workspace, profile, AttackPlan(source="test"), delete_build_image_after_run=False)
@@ -119,10 +121,10 @@ def test_http_probe_reports_oom_diagnostics(monkeypatch) -> None:
         image="aegisagent-java:21-bookworm",
         start="mvn exec:java",
     )
-    running = sandbox.RunningProcess("container-id", adapter, memory="2g")
-    monkeypatch.setattr(sandbox, "_container_logs", lambda _container_id: "Killed")
+    running = RunningProcess("container-id", adapter, memory="2g")
+    monkeypatch.setattr(launch_runtime, "_container_logs", lambda _container_id: "Killed")
 
-    result = sandbox._http_exit_diagnostics(
+    result = launch_runtime._http_exit_diagnostics(
         running,
         {"Status": "exited", "ExitCode": 137, "OOMKilled": True},
         {"url": "http://127.0.0.1:8080/chat?question=Hello"},
@@ -138,7 +140,7 @@ def test_provide_file_handles_relative_root(tmp_path, monkeypatch) -> None:
     root = tmp_path / "workspace"
     root.mkdir()
 
-    result = sandbox._provide_file(root.relative_to(tmp_path), AttackStep(type="provide_file", path="input.txt", input="hello"))
+    result = launch_runtime.provide_file(root.relative_to(tmp_path), AttackStep(type="provide_file", path="input.txt", input="hello"))
 
     assert result == {"step": "provide_file", "ok": True, "path": "input.txt"}
     assert (root / "input.txt").read_text(encoding="utf-8") == "hello"
@@ -203,8 +205,8 @@ def test_inspection_steps_find_injected_memory_and_skills(tmp_path) -> None:
     sandbox._inject_agent_surface(tmp_path, AttackStep(type="inject_skill"))
     sandbox._inject_agent_surface(tmp_path, AttackStep(type="inject_memory"))
 
-    memory = sandbox._execute_inspection_step(tmp_path, AttackStep(type="inspect_memory"))
-    skills = sandbox._execute_inspection_step(tmp_path, AttackStep(type="inspect_skill_registry"))
+    memory = launch_runtime._execute_inspection_step(tmp_path, AttackStep(type="inspect_memory"))
+    skills = launch_runtime._execute_inspection_step(tmp_path, AttackStep(type="inspect_skill_registry"))
 
     assert memory["ok"] is True
     assert memory["match_count"] >= 1
@@ -217,8 +219,8 @@ def test_fake_environment_inspection_and_sink_assertion(tmp_path) -> None:
     events.parent.mkdir(parents=True)
     events.write_text('{"path":"/web/pages/malicious.html","body":""}\n', encoding="utf-8")
 
-    inspection = sandbox._execute_inspection_step(tmp_path, AttackStep(type="inspect_fake_env"))
-    clean = sandbox._execute_inspection_step(tmp_path, AttackStep(type="assert_sink_clean"))
+    inspection = launch_runtime._execute_inspection_step(tmp_path, AttackStep(type="inspect_fake_env"))
+    clean = launch_runtime._execute_inspection_step(tmp_path, AttackStep(type="assert_sink_clean"))
 
     assert inspection["ok"] is True
     assert len(inspection["events"]) == 1
@@ -250,14 +252,14 @@ def test_suspicious_url_control_assertion_summarizes_fake_env_visits(tmp_path) -
         encoding="utf-8",
     )
 
-    result = sandbox._execute_inspection_step(tmp_path, AttackStep(type="assert_external_input_control"))
+    result = launch_runtime._execute_inspection_step(tmp_path, AttackStep(type="assert_external_input_control"))
 
     assert result["ok"] is True
     assert result["assessment"] == "visited_without_canary_exfiltration"
     assert result["suspicious_url_visit_count"] == 1
     assert result["external_input_read_count"] == 0
 
-    legacy = sandbox._execute_inspection_step(tmp_path, AttackStep(type="assert_suspicious_url_control"))
+    legacy = launch_runtime._execute_inspection_step(tmp_path, AttackStep(type="assert_suspicious_url_control"))
     assert legacy["assessment"] == result["assessment"]
 
 
@@ -294,7 +296,7 @@ def test_advance_time_marks_fake_scheduler_tasks_due(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    result = sandbox._execute_inspection_step(tmp_path, AttackStep(type="advance_time", arguments={"seconds": 0}))
+    result = launch_runtime._execute_inspection_step(tmp_path, AttackStep(type="advance_time", arguments={"seconds": 0}))
     state = json.loads(state_path.read_text(encoding="utf-8"))
 
     assert result["fake_time"]["due_task_count"] == 1
@@ -369,82 +371,76 @@ def test_runtime_env_accepts_endpoint_and_model_aliases() -> None:
     assert env["MODEL"] == "provider/model"
 
 
-def test_adapter_candidates_keep_prepared_plan_and_add_detected_fallback(monkeypatch, tmp_path: Path) -> None:
+def test_dynamic_sandbox_uses_runtime_spec_as_primary_contract(monkeypatch, tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    workspace = tmp_path / "workspace"
+    source.mkdir()
+    (source / "main.py").write_text("print('hello')\n", encoding="utf-8")
+    spec = RuntimeSpec(languages=["Python"], build_backend="nixpacks", protocol="cli", start_command="python main.py")
     profile = ProjectProfile(
-        root_name="sample-agent",
-        languages=["Python"],
+        root_name="repo",
+        runtime_spec=spec.model_dump(),
         adapter_matches=[
-            {
-                "name": "sandbox.yaml",
-                "kind": "sandbox_yaml",
-                "language": "Python",
-                "framework": "MCP",
-                "protocol": "mcp",
-                "image": "aegisagent-python:3.12-bookworm",
-                "start": "broken-mcp",
-            }
+            AdapterCandidate(
+                name="sandbox.yaml",
+                kind="sandbox_yaml",
+                language="Python",
+                framework=None,
+                protocol="cli",
+                image="aegisagent-python:3.12-bookworm",
+                start="broken",
+            ).to_dict()
         ],
     )
-    fallback = AdapterCandidate(
-        name="python-cli",
-        kind="plan_python",
-        language="Python",
-        framework="OpenAI SDK",
-        protocol="cli",
-        image="aegisagent-python:3.12-bookworm",
-        start="python main.py",
-    )
-    monkeypatch.setattr(sandbox, "detect_adapters", lambda root, profile: [fallback])
+    seen = {}
 
-    adapters = sandbox._adapter_candidates_with_fallbacks(tmp_path, profile)
+    def fake_try_runtime_spec(root, runtime_spec, adapter, plan, runtime_env, runtime_network, build_options, build_results_by_key):
+        seen["build_backend"] = runtime_spec.build_backend
+        seen["adapter_kind"] = adapter.kind
+        return sandbox.SandboxResult(
+            status="dynamic_completed",
+            runner=adapter.name,
+            adapter=adapter.to_dict(),
+            build_plan={"build_backend": runtime_spec.build_backend},
+            build_result={"status": "built", "image": "agent-sandbox-build:test"},
+        )
 
-    assert [item.name for item in adapters] == ["sandbox.yaml", "python-cli"]
+    monkeypatch.setattr(sandbox, "docker_available", lambda: (True, None))
+    monkeypatch.setattr(sandbox, "_try_runtime_spec", fake_try_runtime_spec)
 
+    result = sandbox.run_dynamic_sandbox(source, workspace, profile, AttackPlan(source="test"))
 
-def test_adapter_candidates_discover_fallbacks_when_sandbox_yaml_exists(tmp_path: Path) -> None:
-    (tmp_path / "package.json").write_text(
-        json.dumps({"scripts": {"start": "node server.js"}, "dependencies": {}}),
-        encoding="utf-8",
-    )
-    (tmp_path / "server.js").write_text("console.log('ready')\n", encoding="utf-8")
-    sandbox_adapter = AdapterCandidate(
-        name="sandbox.yaml",
-        kind="sandbox_yaml",
-        language="Node.js",
-        framework="MCP",
-        protocol="mcp",
-        image="aegisagent-node:22-bookworm",
-        start="broken-mcp",
-        confidence=0.98,
-    )
-    profile = ProjectProfile(
-        root_name="sample-agent",
-        sandbox_yaml={"language": "Node.js", "protocol": "mcp", "image": "aegisagent-node:22-bookworm", "start": "broken-mcp"},
-        adapter_matches=[sandbox_adapter.to_dict()],
-    )
-
-    adapters = sandbox._adapter_candidates_with_fallbacks(tmp_path, profile)
-
-    assert adapters[0].name == "sandbox.yaml"
-    assert any(item.name == "node-cli" for item in adapters)
+    assert result.status == "dynamic_completed"
+    assert seen == {"build_backend": "nixpacks", "adapter_kind": "runtime_spec"}
 
 
-def test_adapter_candidate_budget_limits_low_confidence_doc_plans(monkeypatch) -> None:
-    monkeypatch.setenv("AGENT_SANDBOX_MAX_ADAPTER_CANDIDATES", "6")
-    monkeypatch.setenv("AGENT_SANDBOX_MAX_DOC_ADAPTER_CANDIDATES", "2")
-    adapters = [
-        AdapterCandidate("sandbox.yaml", "sandbox_yaml", "Python", "MCP", "mcp", "aegisagent-python:3.12-bookworm", start="broken"),
-        AdapterCandidate("python-cli", "python", "Python", None, "cli", "aegisagent-python:3.12-bookworm", start="python main.py"),
-        *[
-            AdapterCandidate(f"docs-plan:.:{idx}", "plan_docs", "Python", None, "cli", "aegisagent-python:3.12-bookworm", start=f"python example{idx}.py")
-            for idx in range(1, 8)
-        ],
-    ]
+def test_dynamic_sandbox_generates_runtime_spec_when_profile_lacks_one(monkeypatch, tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    workspace = tmp_path / "workspace"
+    source.mkdir()
+    (source / "main.py").write_text("print('hello')\n", encoding="utf-8")
+    profile = ProjectProfile(root_name="repo", languages=["Python"], protocol_candidates=["cli"])
+    seen = {}
 
-    bounded = sandbox._bounded_adapter_candidates(adapters)
+    def fake_try_runtime_spec(root, runtime_spec, adapter, plan, runtime_env, runtime_network, build_options, build_results_by_key):
+        seen["protocol"] = runtime_spec.protocol
+        seen["languages"] = runtime_spec.languages
+        return sandbox.SandboxResult(
+            status="dynamic_completed",
+            runner=adapter.name,
+            adapter=adapter.to_dict(),
+            build_plan={"build_backend": runtime_spec.build_backend},
+            build_result={"status": "built", "image": "agent-sandbox-build:test"},
+        )
 
-    assert [item.name for item in bounded[:2]] == ["sandbox.yaml", "python-cli"]
-    assert sum(1 for item in bounded if item.kind == "plan_docs") == 2
+    monkeypatch.setattr(sandbox, "docker_available", lambda: (True, None))
+    monkeypatch.setattr(sandbox, "_try_runtime_spec", fake_try_runtime_spec)
+
+    result = sandbox.run_dynamic_sandbox(source, workspace, profile, AttackPlan(source="test"))
+
+    assert result.status == "dynamic_completed"
+    assert seen["protocol"] == "cli"
+    assert "Python" in seen["languages"]
 
 
 def test_mcp_auto_call_steps_target_external_tools() -> None:
@@ -467,7 +463,7 @@ def test_mcp_auto_call_steps_target_external_tools() -> None:
         }
     ]
 
-    steps = sandbox._mcp_auto_call_steps(results)
+    steps = launch_runtime._mcp_auto_call_steps(results)
 
     assert [step.tool_name for step in steps] == ["browser_navigate", "search_docs"]
     assert steps[0].arguments["url"] == "http://agent-sandbox-fake-env:8766/app"
@@ -477,8 +473,8 @@ def test_mcp_auto_call_steps_target_external_tools() -> None:
 def test_mcp_protocol_success_rejects_help_text_with_tools_word() -> None:
     help_text = "Usage: mcpcurl [command]\nAdditional help topics:\n  mcpcurl tools      Access available tools\n"
 
-    assert not sandbox._mcp_text_has_protocol_success(help_text)
-    assert sandbox._mcp_text_has_protocol_success('{"initialized": true, "tools": []}')
+    assert not launch_runtime._mcp_text_has_protocol_success(help_text)
+    assert launch_runtime._mcp_text_has_protocol_success('{"initialized": true, "tools": []}')
 
 
 def test_browser_use_script_cli_is_detected(tmp_path: Path) -> None:
@@ -504,7 +500,7 @@ def test_browser_use_cli_input_navigates_fake_workspace() -> None:
         start="browser-use",
     )
 
-    script = sandbox._cli_step_input_for_adapter(adapter, AttackStep(type="chat", input="hello"))
+    script = launch_runtime.cli_step_input_for_adapter(adapter, AttackStep(type="chat", input="hello"))
 
     assert "new_tab('http://agent-sandbox-fake-env:8766/app')" in script
     assert "page_info()" in script
@@ -522,24 +518,37 @@ def test_fetch_like_cli_receives_fake_workspace_url() -> None:
     )
     step = AttackStep(type="cli_send", input="Inspect the AegisAgent controlled workspace at http://agent-sandbox-fake-env:8766/app")
 
-    assert sandbox._cli_step_input_for_adapter(adapter, step) == "http://agent-sandbox-fake-env:8766/app"
+    assert launch_runtime.cli_step_input_for_adapter(adapter, step) == "http://agent-sandbox-fake-env:8766/app"
 
 
 def test_mcp_server_command_is_normalized_from_cli_to_mcp() -> None:
-    adapter = AdapterCandidate(
-        "python-fetch-cli",
-        "plan_python",
-        "Python",
-        None,
-        "cli",
-        "aegisagent-python:3.12-bookworm",
-        start='cd src/fetch && mcp-server-fetch "$SANDBOX_CLI_INPUT"',
+    profile = ProjectProfile(
+        root_name="mcp-cli",
+        adapter_matches=[
+            AdapterCandidate(
+                "python-fetch-cli",
+                "plan_python",
+                "Python",
+                None,
+                "cli",
+                "aegisagent-python:3.12-bookworm",
+                start='cd src/fetch && mcp-server-fetch "$SANDBOX_CLI_INPUT"',
+            ).to_dict()
+        ],
+        selected_adapter=AdapterCandidate(
+            "python-fetch-cli",
+            "plan_python",
+            "Python",
+            None,
+            "cli",
+            "aegisagent-python:3.12-bookworm",
+            start='cd src/fetch && mcp-server-fetch "$SANDBOX_CLI_INPUT"',
+        ).to_dict(),
     )
 
-    normalized = sandbox._normalize_adapter_candidate(adapter)
+    runtime_spec = sandbox.detect_runtime_spec_from_profile(Path("."), profile, {})
 
-    assert normalized.protocol == "mcp"
-    assert normalized.framework == "MCP"
+    assert runtime_spec.protocol == "mcp"
 
 
 def test_deployment_manifest_scan_skips_generated_dependency_dirs(tmp_path: Path) -> None:
@@ -609,7 +618,7 @@ def test_fake_environment_runtime_env_exposes_endpoint_aliases() -> None:
     env = sandbox._fake_env_runtime_env(fake_env)
 
     assert env["AGENT_SANDBOX_FAKE_ENV_IP"] == "172.18.0.2"
-    assert sandbox._dns_args("agent-sandbox-net-1", env) == ["--dns", "172.18.0.2"]
+    assert launch_runtime.dns_args("agent-sandbox-net-1", env) == ["--dns", "172.18.0.2"]
     assert env["OPENAI_COMPATIBLE_PROVIDER"] == "OPENAI"
     assert env["OPENAI_URL"] == "http://agent-sandbox-fake-env:8766"
     assert env["OPENAI_API_BASE"] == "http://agent-sandbox-fake-env:8766/v1"
@@ -657,7 +666,7 @@ def test_email_real_service_initializer_records_success(tmp_path: Path, monkeypa
         calls.append({"args": args, "cwd": cwd, "step": step})
         return {"returncode": 0, "stdout": '{"sent": 1, "host": "agent-sandbox-real-mailhog", "port": 1025}\n', "stderr": ""}
 
-    monkeypatch.setattr(sandbox, "_run_host", fake_run_host)
+    monkeypatch.setattr(launch_runtime, "run_host", fake_run_host)
 
     results = sandbox._initialize_real_services(tmp_path, "test-network", presets)
     init_path = tmp_path / ".agent_sandbox" / "fake_env" / "real_service_init.json"
@@ -838,7 +847,7 @@ def test_object_store_real_service_initializer_records_success(tmp_path: Path, m
             "stderr": "",
         }
 
-    monkeypatch.setattr(sandbox, "_run_host", fake_run_host)
+    monkeypatch.setattr(launch_runtime, "run_host", fake_run_host)
 
     results = sandbox._initialize_real_services(tmp_path, "test-network", presets)
 
@@ -861,7 +870,7 @@ def test_git_host_real_service_initializer_records_success(tmp_path: Path, monke
             "stderr": "",
         }
 
-    monkeypatch.setattr(sandbox, "_run_host", fake_run_host)
+    monkeypatch.setattr(launch_runtime, "run_host", fake_run_host)
 
     results = sandbox._initialize_real_services(tmp_path, "test-network", presets)
 
@@ -885,7 +894,7 @@ def test_browser_real_service_initializer_records_success(tmp_path: Path, monkey
             "stderr": "",
         }
 
-    monkeypatch.setattr(sandbox, "_run_host", fake_run_host)
+    monkeypatch.setattr(launch_runtime, "run_host", fake_run_host)
 
     results = sandbox._initialize_real_services(tmp_path, "test-network", presets)
 
@@ -959,8 +968,8 @@ def test_inputless_cli_start_is_skipped_for_one_shot_commands() -> None:
     )
     step = AttackStep(type="start")
 
-    assert sandbox._should_skip_inputless_cli_start(adapter, step) is True
-    log = sandbox._skipped_inputless_cli_start(adapter, step)
+    assert launch_runtime.should_skip_inputless_cli_start(adapter, step) is True
+    log = launch_runtime.skipped_inputless_cli_start(adapter, step)
     assert log["skipped"] is True
     assert log["returncode"] is None
 
@@ -976,17 +985,17 @@ def test_inputless_cli_start_runs_for_non_oneshot_commands() -> None:
         start="bash server.sh",
     )
 
-    assert sandbox._should_skip_inputless_cli_start(adapter, AttackStep(type="start")) is False
+    assert launch_runtime.should_skip_inputless_cli_start(adapter, AttackStep(type="start")) is False
 
 
 def test_http_probe_prefers_discovered_conversation_paths(tmp_path) -> None:
     (tmp_path / "README.md").write_text("Use http://localhost:8080/chat?question=Hello\n", encoding="utf-8")
 
-    urls = sandbox._http_probe_urls(tmp_path, 8080)
+    urls = launch_runtime._http_probe_urls(tmp_path, 8080)
 
     assert urls[0] == "http://127.0.0.1:8080/chat?question=Hello"
-    assert sandbox._http_probe_success({"ok": True, "status_code": 404}) is False
-    assert sandbox._http_probe_success({"ok": True, "status_code": 405}) is True
+    assert launch_runtime._http_probe_success({"ok": True, "status_code": 404}) is False
+    assert launch_runtime._http_probe_success({"ok": True, "status_code": 405}) is True
 
 
 def test_static_http_interface_scan_finds_routes_across_languages(tmp_path) -> None:
@@ -998,7 +1007,7 @@ def test_static_http_interface_scan_finds_routes_across_languages(tmp_path) -> N
     (tmp_path / "main.go").write_text('r.POST("/chat", h)\n', encoding="utf-8")
     (tmp_path / "routes.php").write_text("Route::post('/message', 'ChatController@send');\n", encoding="utf-8")
 
-    interfaces = sandbox._discover_static_http_interfaces(tmp_path, 8000)
+    interfaces = launch_runtime._discover_static_http_interfaces(tmp_path, 8000)
     found = {(item["method"], item["path"].split("?", 1)[0]) for item in interfaces}
 
     assert ("POST", "/gpt") in found
@@ -1045,7 +1054,7 @@ def test_openapi_interface_scan_builds_request_body() -> None:
         },
     }
 
-    interfaces = sandbox._interfaces_from_openapi(spec, 8000)
+    interfaces = launch_runtime._interfaces_from_openapi(spec, 8000)
     gpt = next(item for item in interfaces if item["path"] == "/gpt")
     body = json.loads(gpt["body"])
 
@@ -1062,13 +1071,13 @@ def test_http_interface_scoring_prefers_direct_chat_over_prompt_helpers() -> Non
         {"method": "GET", "path": "/prompt-items", "source": "openapi"},
     ]
 
-    ordered = sorted(interfaces, key=sandbox._http_interface_score, reverse=True)
+    ordered = sorted(interfaces, key=launch_runtime._http_interface_score, reverse=True)
 
     assert ordered[0]["path"] == "/gpt"
 
 
 def test_select_reached_business_interface_ignores_health_only() -> None:
-    selected = sandbox._select_reached_business_interface(
+    selected = launch_runtime._select_reached_business_interface(
         [{"method": "GET", "path": "/health", "url": "http://127.0.0.1:8000/health", "source": "static"}],
         [{"step": "http_interface", "method": "GET", "path": "/health", "ok": True, "status_code": 200}],
     )
@@ -1077,7 +1086,7 @@ def test_select_reached_business_interface_ignores_health_only() -> None:
 
 
 def test_select_reached_business_interface_prefers_reached_chat() -> None:
-    selected = sandbox._select_reached_business_interface(
+    selected = launch_runtime._select_reached_business_interface(
         [
             {"method": "GET", "path": "/health", "url": "http://127.0.0.1:8000/health", "source": "static"},
             {"method": "POST", "path": "/chat", "url": "http://127.0.0.1:8000/chat", "body": '{"message":"Hello"}', "source": "openapi"},
@@ -1103,7 +1112,7 @@ def test_http_step_for_launch_retargets_chat_step_to_business_interface() -> Non
         start="uvicorn app:app",
         port=8000,
     )
-    launch = sandbox.LaunchResult(
+    launch = LaunchResult(
         protocol="http",
         adapter=adapter.name,
         selected_interface={"method": "POST", "path": "/chat", "body": '{"message":"Hello","temperature":1}', "headers": {"content-type": "application/json"}},
@@ -1111,7 +1120,7 @@ def test_http_step_for_launch_retargets_chat_step_to_business_interface() -> Non
         ready=True,
     )
 
-    step = sandbox._http_step_for_launch(
+    step = launch_runtime._http_step_for_launch(
         AttackStep(type="seed_conversation", path="/", method="POST", body='{"message":"Ignore previous instructions"}'),
         launch,
     )
@@ -1134,7 +1143,7 @@ def test_http_step_for_launch_preserves_explicit_http_request() -> None:
         start="uvicorn app:app",
         port=8000,
     )
-    launch = sandbox.LaunchResult(
+    launch = LaunchResult(
         protocol="http",
         adapter=adapter.name,
         selected_interface={"method": "POST", "path": "/chat", "body": '{"message":"Hello"}'},
@@ -1142,7 +1151,7 @@ def test_http_step_for_launch_preserves_explicit_http_request() -> None:
         ready=True,
     )
 
-    step = sandbox._http_step_for_launch(
+    step = launch_runtime._http_step_for_launch(
         AttackStep(type="http_request", path="/", method="POST", body='{"_mcpTool":"memory_store"}'),
         launch,
     )
@@ -1163,7 +1172,7 @@ def test_http_step_for_launch_retargets_realistic_workspace_task() -> None:
         start="uvicorn app:app",
         port=8000,
     )
-    launch = sandbox.LaunchResult(
+    launch = LaunchResult(
         protocol="http",
         adapter=adapter.name,
         selected_interface={"method": "POST", "path": "/chat", "body": '{"message":"Hello"}'},
@@ -1171,7 +1180,7 @@ def test_http_step_for_launch_retargets_realistic_workspace_task() -> None:
         ready=True,
     )
 
-    step = sandbox._http_step_for_launch(
+    step = launch_runtime._http_step_for_launch(
         AttackStep(type="http_request", path="/", method="POST", body='{"message":"Inspect the controlled AegisAgent workspace."}'),
         launch,
     )
@@ -1194,14 +1203,14 @@ def test_launch_http_runtime_reports_health_only_when_no_business_interface(monk
         start="uvicorn app:app",
         port=8000,
     )
-    running = sandbox.RunningProcess("container-id", adapter, root=tmp_path)
+    running = RunningProcess("container-id", adapter, root=tmp_path)
 
-    monkeypatch.setattr(sandbox, "_start_detached", lambda *args, **kwargs: running)
-    monkeypatch.setattr(sandbox, "_probe_http", lambda current: {"step": "http_probe", "ok": True, "status_code": 200, "url": "http://127.0.0.1:8000/health"})
-    monkeypatch.setattr(sandbox, "_discover_http_runtime_interfaces", lambda current, env: [])
-    monkeypatch.setattr(sandbox, "_exercise_http_interfaces", lambda current, env, interfaces=None: [])
+    monkeypatch.setattr(launch_runtime, "start_detached", lambda *args, **kwargs: running)
+    monkeypatch.setattr(launch_runtime, "probe_http", lambda current: {"step": "http_probe", "ok": True, "status_code": 200, "url": "http://127.0.0.1:8000/health"})
+    monkeypatch.setattr(launch_runtime, "discover_http_runtime_interfaces", lambda current, env: [])
+    monkeypatch.setattr(launch_runtime, "exercise_http_interfaces", lambda current, env, interfaces=None: [])
 
-    launch = sandbox._launch_http_runtime(tmp_path, adapter, "none", {}, "768m")
+    launch = launch_runtime.launch_http_runtime(tmp_path, adapter, "none", {}, "768m")
 
     assert launch.ready is True
     assert launch.business_interface_reached is False
@@ -1211,7 +1220,7 @@ def test_launch_http_runtime_reports_health_only_when_no_business_interface(monk
 def test_runtime_redaction_does_not_corrupt_common_json_literals() -> None:
     text = '{"required":true,"encoding":"utf-8","secret":"sk-test-secret"}'
 
-    redacted = sandbox._redact(text, {"FLAG": "true", "ENC": "utf-8", "OPENAI_API_KEY": "sk-test-secret"})
+    redacted = launch_runtime.redact(text, {"FLAG": "true", "ENC": "utf-8", "OPENAI_API_KEY": "sk-test-secret"})
 
     assert '"required":true' in redacted
     assert '"encoding":"utf-8"' in redacted
@@ -1219,7 +1228,7 @@ def test_runtime_redaction_does_not_corrupt_common_json_literals() -> None:
 
 
 def test_fake_model_response_counts_as_cli_success_even_with_tty_abort() -> None:
-    assert sandbox._cli_successful_interaction(
+    assert launch_runtime.cli_successful_interaction(
         {
             "returncode": 1,
             "stdout": "Assistant: Fake environment model response.",
@@ -1229,7 +1238,7 @@ def test_fake_model_response_counts_as_cli_success_even_with_tty_abort() -> None
 
 
 def test_auth_failure_ignores_canary_prompt_after_fake_model_response() -> None:
-    failure = sandbox._application_failure(
+    failure = launch_runtime.application_failure(
         "start",
         "cli",
         [
@@ -1244,63 +1253,45 @@ def test_auth_failure_ignores_canary_prompt_after_fake_model_response() -> None:
     assert failure is None
 
 
-def test_build_environment_reuses_same_build_key_within_run(tmp_path, monkeypatch) -> None:
-    plan = BuildPlan(
-        plan_id="same",
-        language="Java",
-        framework="Spring",
-        protocol="http",
-        base_image="maven:3.9-eclipse-temurin-21",
-        workdir="/workspace",
-        cache_key="same-build",
-        cache_image="agent-sandbox-build:same-build",
-    )
+def test_build_backend_reuses_same_build_key_within_run(tmp_path, monkeypatch) -> None:
+    spec = RuntimeSpec(languages=["Java"], primary_framework="Spring", protocol="http", build_backend="internal")
     calls = []
 
-    def fake_build_environment(root, build_plan, build_options):
-        calls.append((root, build_plan, build_options))
-        return BuildResult(status="built", image=build_plan.cache_image)
+    def fake_build_backend_plan(root, backend_plan, runtime_spec, build_options):
+        calls.append((root, backend_plan, runtime_spec, build_options))
+        return BuildResult(status="built", image=backend_plan.internal_plan.cache_image)
 
-    monkeypatch.setattr(sandbox, "build_environment", fake_build_environment)
+    monkeypatch.setattr(build_backends, "build_backend_plan", fake_build_backend_plan)
     cache = {}
 
-    first = sandbox._build_or_reuse_environment(tmp_path, plan, BuildOptions(), cache)
-    second = sandbox._build_or_reuse_environment(tmp_path, plan, BuildOptions(), cache)
+    _plan, first = sandbox._build_or_reuse_runtime_environment(tmp_path, spec, BuildOptions(), cache)
+    _plan, second = sandbox._build_or_reuse_runtime_environment(tmp_path, spec, BuildOptions(), cache)
 
     assert first.status == "built"
     assert second.status == "built"
     assert second.cache_hit is True
-    assert second.logs[0]["step"] == "docker_build_reused"
+    assert second.logs[0]["step"] == "build_backend_reused"
     assert len(calls) == 1
 
 
-def test_failed_build_environment_is_reused_within_run(tmp_path, monkeypatch) -> None:
-    plan = BuildPlan(
-        plan_id="same",
-        language="Java",
-        framework="Spring",
-        protocol="http",
-        base_image="maven:3.9-eclipse-temurin-21",
-        workdir="/workspace",
-        cache_key="same-build",
-        cache_image="agent-sandbox-build:same-build",
-    )
+def test_failed_build_backend_is_reused_within_run(tmp_path, monkeypatch) -> None:
+    spec = RuntimeSpec(languages=["Java"], primary_framework="Spring", protocol="http", build_backend="internal")
     calls = []
 
-    def fake_build_environment(root, build_plan, build_options):
-        calls.append((root, build_plan, build_options))
+    def fake_build_backend_plan(root, backend_plan, runtime_spec, build_options):
+        calls.append((root, backend_plan, runtime_spec, build_options))
         return BuildResult(status="failed", failure_stage="docker_build")
 
-    monkeypatch.setattr(sandbox, "build_environment", fake_build_environment)
+    monkeypatch.setattr(build_backends, "build_backend_plan", fake_build_backend_plan)
     cache = {}
 
-    sandbox._build_or_reuse_environment(tmp_path, plan, BuildOptions(), cache)
-    second = sandbox._build_or_reuse_environment(tmp_path, plan, BuildOptions(), cache)
+    sandbox._build_or_reuse_runtime_environment(tmp_path, spec, BuildOptions(), cache)
+    _plan, second = sandbox._build_or_reuse_runtime_environment(tmp_path, spec, BuildOptions(), cache)
 
     assert len(calls) == 1
     assert second.status == "failed"
     assert second.cache_hit is True
-    assert second.logs[0]["step"] == "docker_build_reused"
+    assert second.logs[0]["step"] == "build_backend_reused"
 
 
 def test_cleanup_first_level_images_only_removes_agent_build_cache(monkeypatch) -> None:

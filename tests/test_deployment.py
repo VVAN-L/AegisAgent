@@ -712,3 +712,97 @@ def test_build_args_include_dependency_mirrors(monkeypatch) -> None:
     assert "--build-arg" in args
     assert "PIP_INDEX_URL=https://pypi.example/simple" in args
     assert any(item.startswith("NPM_REGISTRY=") for item in args)
+
+
+def test_external_build_failure_does_not_fallback(monkeypatch, tmp_path: Path) -> None:
+    plan = deployment.BuildPlan(
+        plan_id="external",
+        language="Node.js",
+        framework=None,
+        protocol="http",
+        base_image="node:22-bookworm",
+        workdir="/workspace",
+        cache_key="external",
+        cache_image="agent-sandbox-build:external",
+        build_backend="nixpacks",
+    )
+
+    def fail_external(_root: Path, _plan: deployment.BuildPlan, _options: deployment.BuildOptions) -> deployment.BuildResult:
+        return deployment.BuildResult(status="failed", failure_stage="nixpacks_build", failure_class="external_build_failed", human_reason="Nixpacks build failed.")
+
+    def internal_should_not_run(*_args, **_kwargs):
+        raise AssertionError("legacy internal fallback should be disabled by default")
+
+    monkeypatch.setenv("AGENT_SANDBOX_ENABLE_BUILD_BACKENDS", "1")
+    monkeypatch.setattr(deployment, "_build_with_external_backend", fail_external)
+    monkeypatch.setattr(deployment, "_build_environment_internal", internal_should_not_run)
+
+    result = deployment.build_environment(tmp_path, plan, deployment.BuildOptions())
+
+    assert result.status == "failed"
+    assert result.failure_stage == "nixpacks_build"
+    assert result.failure_class == "external_build_failed"
+    assert result.attempts == [{"backend": "nixpacks", "status": "failed", "failure_class": "external_build_failed"}]
+
+
+def test_nixpacks_build_respects_explicit_empty_build_phase(monkeypatch, tmp_path: Path) -> None:
+    plan = deployment.BuildPlan(
+        plan_id="external",
+        language="Node.js",
+        framework=None,
+        protocol="http",
+        base_image="node:22-bookworm",
+        workdir="/workspace",
+        cache_key="external",
+        cache_image="agent-sandbox-build:external",
+        build_backend="nixpacks",
+        start_command="pnpm --filter app run dev",
+    )
+    seen = {}
+
+    def fake_run_external_build(command, root):
+        seen["command"] = command
+        return subprocess.CompletedProcess(command, 0, "ok", ""), False, 0.1
+
+    monkeypatch.setattr(deployment, "resolve_executable", lambda _name: "nixpacks")
+    monkeypatch.setattr(deployment, "_run_external_build", fake_run_external_build)
+    monkeypatch.setattr(deployment, "_image_exists", lambda image: image == plan.cache_image)
+    monkeypatch.setattr(deployment, "_prune_cache", lambda **_kwargs: None)
+
+    result = deployment._build_with_nixpacks(tmp_path, plan, deployment.BuildOptions(), 0.0)
+
+    assert result.status == "built"
+    assert "--build-cmd" in seen["command"]
+    assert seen["command"][seen["command"].index("--build-cmd") + 1] == "true"
+    assert seen["command"][seen["command"].index("--start-cmd") + 1] == "pnpm --filter app run dev"
+
+
+def test_nixpacks_build_uses_plan_build_commands(monkeypatch, tmp_path: Path) -> None:
+    plan = deployment.BuildPlan(
+        plan_id="external",
+        language="Node.js",
+        framework=None,
+        protocol="http",
+        base_image="node:22-bookworm",
+        workdir="/workspace",
+        cache_key="external",
+        cache_image="agent-sandbox-build:external",
+        build_backend="nixpacks",
+        build_commands=["pnpm --filter app build"],
+        start_command="pnpm --filter app start",
+    )
+    seen = {}
+
+    def fake_run_external_build(command, root):
+        seen["command"] = command
+        return subprocess.CompletedProcess(command, 0, "ok", ""), False, 0.1
+
+    monkeypatch.setattr(deployment, "resolve_executable", lambda _name: "nixpacks")
+    monkeypatch.setattr(deployment, "_run_external_build", fake_run_external_build)
+    monkeypatch.setattr(deployment, "_image_exists", lambda image: image == plan.cache_image)
+    monkeypatch.setattr(deployment, "_prune_cache", lambda **_kwargs: None)
+
+    result = deployment._build_with_nixpacks(tmp_path, plan, deployment.BuildOptions(), 0.0)
+
+    assert result.status == "built"
+    assert seen["command"][seen["command"].index("--build-cmd") + 1] == "pnpm --filter app build"

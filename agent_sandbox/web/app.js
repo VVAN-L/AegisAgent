@@ -26,6 +26,11 @@ const emptyState = document.querySelector("#empty-state");
 const statusPanel = document.querySelector("#run-status");
 const reportView = document.querySelector("#report-view");
 const deleteBuildImageInput = document.querySelector("#delete-build-image");
+const executionModeInput = document.querySelector("#execution-mode");
+const handoffPanel = document.querySelector("#handoff-panel");
+const handoffJsonInput = document.querySelector("#handoff-json");
+const loadHandoffTemplateButton = document.querySelector("#load-handoff-template");
+const submitHandoffButton = document.querySelector("#submit-handoff");
 
 let currentReport = null;
 let currentRun = null;
@@ -44,6 +49,10 @@ toggleKeyButton.addEventListener("click", () => {
 });
 
 refreshReserveButton.addEventListener("click", loadImageReserve);
+loadHandoffTemplateButton?.addEventListener("click", () => {
+  if (currentRun?.id) loadHandoffTemplate(currentRun.id);
+});
+submitHandoffButton?.addEventListener("click", submitRuntimeHandoff);
 
 fileInput.addEventListener("change", () => {
   const file = fileInput.files[0];
@@ -69,6 +78,7 @@ form.addEventListener("submit", async (event) => {
   downloadButton.disabled = true;
   emptyState.classList.add("hidden");
   reportView.classList.add("hidden");
+  handoffPanel?.classList.add("hidden");
   statusPanel.classList.remove("hidden");
   statusPanel.innerHTML = "";
   submitButton.disabled = true;
@@ -92,7 +102,8 @@ form.addEventListener("submit", async (event) => {
       payload.append("runtime_env", JSON.stringify(runtimeEnv));
     }
 
-    const response = await fetch("/api/runs", { method: "POST", body: payload });
+    const executionMode = executionModeInput?.value || "auto";
+    const response = await fetch(`/api/runs?execution_mode=${encodeURIComponent(executionMode)}`, { method: "POST", body: payload });
     if (!response.ok) {
       throw new Error(await readError(response));
     }
@@ -147,6 +158,7 @@ function buildProviders() {
   if (document.querySelector("#llm-audit").checked) roles.push("audit");
   if (document.querySelector("#llm-build").checked) roles.push("build");
   if (document.querySelector("#llm-attack").checked) roles.push("attack");
+  if (document.querySelector("#llm-provenance")?.checked) roles.push("provenance");
 
   return roles.map((role) => ({
     provider: provider === "custom" ? "openai-compatible" : provider,
@@ -224,11 +236,73 @@ async function pollRun(runId) {
     const events = eventsResponse.ok ? (await eventsResponse.json()).events || [] : [];
     currentRun = run;
     renderStatus(run, events);
+    if (run.status === "waiting" || run.stage === "handoff_ready") {
+      await loadHandoffTemplate(runId);
+      return;
+    }
     if (run.status === "completed" || run.status === "failed") {
       await loadReport(runId);
       return;
     }
     await sleep(1500);
+  }
+}
+
+async function loadHandoffTemplate(runId) {
+  const response = await fetch(`/api/runs/${runId}/handoff-template`);
+  if (!response.ok) {
+    throw new Error(await readError(response));
+  }
+  const template = await response.json();
+  handoffPanel?.classList.remove("hidden");
+  reportView.classList.add("hidden");
+  handoffJsonInput.value = JSON.stringify({ ...template, runtime_mode: "external_build" }, null, 2);
+}
+
+async function submitRuntimeHandoff() {
+  if (!currentRun?.id) {
+    setError("没有可继续的运行任务。");
+    return;
+  }
+  let handoff;
+  try {
+    handoff = JSON.parse(handoffJsonInput.value || "{}");
+  } catch (error) {
+    setError(`Runtime handoff JSON 无效：${error.message || error}`);
+    return;
+  }
+  submitHandoffButton.disabled = true;
+  submitHandoffButton.textContent = "继续测试中";
+  try {
+    const submitResponse = await fetch(`/api/runs/${currentRun.id}/handoff`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(handoff),
+    });
+    if (!submitResponse.ok) {
+      throw new Error(await readError(submitResponse));
+    }
+    const payload = new FormData();
+    payload.append("runtime_network", document.querySelector("#runtime-network").value);
+    payload.append("build_mode", document.querySelector("#build-mode").value);
+    payload.append("cache_policy", "use");
+    payload.append("delete_build_image_after_run", deleteBuildImageInput?.checked ? "true" : "false");
+    const providers = buildProviders();
+    if (providers.length > 0) payload.append("providers", JSON.stringify(providers));
+    const runtimeEnv = buildRuntimeEnv();
+    if (Object.keys(runtimeEnv).length > 0) payload.append("runtime_env", JSON.stringify(runtimeEnv));
+    const resumeResponse = await fetch(`/api/runs/${currentRun.id}/resume`, { method: "POST", body: payload });
+    if (!resumeResponse.ok) {
+      throw new Error(await readError(resumeResponse));
+    }
+    currentRun = await resumeResponse.json();
+    handoffPanel?.classList.add("hidden");
+    await pollRun(currentRun.id);
+  } catch (error) {
+    setError(error.message || String(error));
+  } finally {
+    submitHandoffButton.disabled = false;
+    submitHandoffButton.textContent = "提交并继续测试";
   }
 }
 
